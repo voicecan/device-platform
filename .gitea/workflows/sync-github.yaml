@@ -14,6 +14,9 @@ jobs:
     if: github.ref == 'refs/heads/github'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    container:
+      image: docker.gitea.com/runner-images:ubuntu-latest
+      options: --network host
     steps:
       - uses: https://git.voice-can.com/actions/checkout@v7
         with:
@@ -39,6 +42,8 @@ jobs:
             exit 1
           fi
 
-          git -c credential.helper= \
+          timeout 90s git -c http.version=HTTP/1.1 \
+            -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 \
+            -c credential.helper= \
             -c 'credential.https://github.com.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$GITHUB_PUSH_TOKEN"; fi; }; f' \
             push https://github.com/voicecan/device-platform.git HEAD:refs/heads/main
