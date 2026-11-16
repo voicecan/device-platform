@@ -14,7 +14,9 @@ type Group = { id: string; name: string };
 type Application = { id: string; name: string; group_id: string; status: string; channels: string[] };
 type Setup =
   | { kind: 'local'; plan: LocalPlan }
-  | { kind: 'remote'; url: string; scopes: string[]; name: string; application: Application };
+  | { kind: 'remote'; url: string; scopes: string[]; name: string; applicationName: string };
+
+const viewerRecordingScopes = [...metadataScopes, 'recordings:download_link:create'];
 
 const clientPreference = 'voicecan.ai.client';
 const loopbackHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -95,6 +97,7 @@ export function McpQuickStart({ t, canConfigure, recordingId }: {
   const [status, setStatus] = useState<McpConnectionStatus>();
   const [groups, setGroups] = useState<Group[]>([]);
   const [groupId, setGroupId] = useState('');
+  const [applicationId, setApplicationId] = useState('');
   const [client, setClient] = useState<AiClient>(preferredClient);
   const [access, setAccess] = useState<McpAccess>('recordings');
   const [consent, setConsent] = useState(false);
@@ -114,23 +117,35 @@ export function McpQuickStart({ t, canConfigure, recordingId }: {
   const serverReady = Boolean(address) || isLocal;
   const requiresLocalConnection = Boolean(address && client === 'deepseek_harness');
   const configuredName = status?.server_names?.[access];
-  const canPrepare = canConfigure && !busy && !loading && serverReady && !requiresLocalConnection && Boolean(groupId && consent && configuredName);
+  const viewerScopes = access === 'recordings' ? viewerRecordingScopes : metadataScopes;
+  const remoteApplications = status?.remote_applications ?? [];
+  const canUseExistingApp = !canConfigure && Boolean(address) && remoteApplications.length > 0;
+  const compatibleApps = remoteApplications.filter((app) => app.group_id === groupId && viewerScopes.every((scope) => app.scopes.includes(scope)));
+  const selectedApp = compatibleApps.find((app) => app.id === applicationId) ?? compatibleApps[0];
+  const canReadAudio = canConfigure || remoteApplications.some((app) =>
+    app.group_id === groupId && viewerRecordingScopes.every((scope) => app.scopes.includes(scope)));
+  const canPrepare = (canConfigure || (canUseExistingApp && Boolean(selectedApp))) &&
+    !busy && !loading && serverReady && !requiresLocalConnection && Boolean(groupId && consent && configuredName);
   const serverName = (setup?.kind === 'local' ? setup.plan.server_name : setup?.name) ?? configuredName;
 
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
     setError('');
-    void Promise.all([
-      canConfigure ? api('/user-groups', { signal: controller.signal }) : Promise.resolve([]),
-      readMcpConnectionStatus(controller.signal),
-    ]).then(([data, availability]) => {
+    void readMcpConnectionStatus(controller.signal).then(async (availability) => {
+      const apps = (availability.remote_applications ?? []).filter((app) => metadataScopes.every((scope) => app.scopes.includes(scope)));
+      const data = canConfigure || apps.length ? await api('/user-groups', { signal: controller.signal }) : [];
       if (controller.signal.aborted) return;
-      const list = collectionOf(data).map((group) => ({ id: String(group.id), name: String(group.name) }));
+      const list = collectionOf(data)
+        .filter((group) => canConfigure || apps.some((app) => app.group_id === group.id))
+        .map((group) => ({ id: String(group.id), name: String(group.name) }));
       setGroups(list);
       setGroupId((previous) => list.some((group) => group.id === previous) ? previous : list.length === 1 ? list[0]!.id : '');
-      setStatus(availability);
-    }, (cause) => {
+      if (!canConfigure && !apps.some((app) => viewerRecordingScopes.every((scope) => app.scopes.includes(scope)))) {
+        setAccess('metadata');
+      }
+      setStatus({ ...availability, remote_applications: apps });
+    }).catch((cause) => {
       if (!controller.signal.aborted) setError(errorMessage(cause));
     }).finally(() => {
       if (!controller.signal.aborted) setLoading(false);
@@ -174,9 +189,9 @@ export function McpQuickStart({ t, canConfigure, recordingId }: {
         });
         setSetup({ kind: 'local', plan });
       } else if (address && configuredName) {
-        const scopes = access === 'recordings' ? recordingScopes : metadataScopes;
-        const application = await prepareRemoteApplication(groupId, scopes, access);
-        setSetup({ kind: 'remote', url: address, scopes, application, name: configuredName });
+        const scopes = canConfigure && access === 'recordings' ? recordingScopes : viewerScopes;
+        const application = canConfigure ? await prepareRemoteApplication(groupId, scopes, access) : selectedApp;
+        if (application) setSetup({ kind: 'remote', url: address, scopes, applicationName: application.name, name: configuredName });
       }
     } catch (cause) {
       setError(errorMessage(cause));
@@ -276,13 +291,17 @@ export function McpQuickStart({ t, canConfigure, recordingId }: {
           options={otherAiClients.map((id) => ({ value: id, label: t(aiClientNames[id]) }))}/> : null}
       </fieldset>
 
-      {!canConfigure ? <p className="hint">{t('Ask an administrator to set up a connection for your device group.')}</p> : loading ? <p role="status">{t('Loading connection options…')}</p> : status ? <>
+      {loading ? <p role="status">{t('Loading connection options…')}</p> : !canConfigure && !canUseExistingApp
+        ? <p className="hint">{t('Ask an administrator to set up a connection for your device group.')}</p> : status ? <>
         <fieldset className="ai-setup-section ai-connection-form" disabled={busy}>
           <legend className="sr-only">{t('Set up access')}</legend>
           {requiresLocalConnection ? <p className="hint">{t('DeepSeek Harness currently uses the local connection. Its MCP client does not support this server’s OAuth sign-in.')}</p> : serverReady ? <>
             {groups.length > 1 ? <Field id="ai-group" label={t('Device group')} value={groupId} onChange={(value) => { setGroupId(value); reset(); }}
               placeholder={t('Choose a group')} options={groups.map((group) => ({ value: group.id, label: group.name }))}/> : null}
             {!groups.length ? <p className="hint">{t('Create a device group before connecting a tool.')}</p> : null}
+            {compatibleApps.length > 1 && canUseExistingApp ? <Field id="ai-application" label={t('Application')} value={selectedApp?.id ?? ''}
+              onChange={(value) => { setApplicationId(value); reset(); }}
+              options={compatibleApps.map((app) => ({ value: app.id, label: app.name }))}/> : null}
             {selectedGroup ? <label className="ai-consent">
               <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)}/>
               <span>{t(access === 'recordings'
@@ -290,14 +309,17 @@ export function McpQuickStart({ t, canConfigure, recordingId }: {
                 : 'Allow this tool to view the device and recording lists in {group}.', { group: selectedGroup.name })}</span>
             </label> : null}
             <div className="ai-setup-actions">
-              <Button type="button" disabled={!canPrepare} onClick={() => void prepare(connectLabel === 'Add to Codex')}>{t(busy ? 'Preparing connection…' : connectLabel)}</Button>
+              <Button type="button" readOnlySafe={canUseExistingApp} disabled={!canPrepare} onClick={() => void prepare(connectLabel === 'Add to Codex')}>{t(busy ? 'Preparing connection…' : connectLabel)}</Button>
               {connectLabel === 'Add to Codex' ? <CodexQuickstartGuide locale={locale} t={t}/> : null}
             </div>
             <details className="recording-disclosure ai-mcp-advanced">
               <summary>{t('Advanced settings')}</summary>
               <Field id="ai-access" label={t('Recording access')} value={access}
                 onChange={(value) => { setAccess(value === 'metadata' ? 'metadata' : 'recordings'); reset(); }}
-                options={[{ value: 'recordings', label: t('Read and process recordings') }, { value: 'metadata', label: t('Browse recording lists') }]}/>
+                options={[
+                  ...(canReadAudio ? [{ value: 'recordings', label: t('Read and process recordings') }] : []),
+                  { value: 'metadata', label: t('Browse recording lists') },
+                ]}/>
               {connectLabel === 'Add to Codex' ? <div className="ai-setup-actions"><Button type="button" kind="secondary" disabled={!canPrepare} onClick={() => void prepare(false)}>{t('Manual configuration')}</Button></div> : null}
             </details>
           </> : <p className="hint">{t('Complete step 1 to generate the connection configuration.')}</p>}
@@ -312,7 +334,7 @@ export function McpQuickStart({ t, canConfigure, recordingId }: {
             </div>
           </div>
           {setup.kind === 'remote' ? <RemoteToolSetup t={t} client={client} url={setup.url} scopes={setup.scopes} name={setup.name}
-            applicationName={setup.application.name} copy={(value) => void copy(value)}/> : <>
+            applicationName={setup.applicationName} copy={(value) => void copy(value)}/> : <>
             {!setup.plan.installation ? <p>{t(localSetupHints[client] ?? (setup.plan.install_command
               ? 'Run the setup command in the terminal on this computer.' : 'Merge the server entry into the settings for your AI tool.'))}</p> : null}
             {client === 'openclaw' ? <p>{t('Stop the OpenClaw Gateway during setup, then start it again after signing in.')}</p> : null}

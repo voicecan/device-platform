@@ -28,11 +28,14 @@ export function registerQuickMcpRoutes(deps: Pick<OpenPlatformDependencies, 'app
     reply.header('cache-control', 'private, no-store');
     const localAvailable = loopback(request.ip) && await available();
     const endpoint = mcpEndpoint();
+    const remoteApplications = endpoint.protocol === 'https:' && !loopback(endpoint.hostname) && !context.isSystemAdmin && !context.isGroupAdmin
+      ? await service.listRemoteMcpApplications(context) : [];
     return {
       success: true, code: '', message: 'success', request_id: request.id,
       data: {
         available: localAvailable, can_install: context.isSystemAdmin && localAvailable,
         scopes: metadataScopes, mcp_url: endpoint.href,
+        remote_applications: remoteApplications,
         server_names: { metadata: mcpServerName(endpoint, 'metadata'), recordings: mcpServerName(endpoint, 'recordings') },
       },
     };

@@ -15,7 +15,7 @@ const passwords = { VOICECAN_DEMO_ADMIN_PASSWORD: 'admin test correct horse batt
 
 test('Group viewer shares recordings without business writes or Application/OAuth escalation', async (t) => {
   const dataDir = await mkdtemp(join(tmpdir(), 'voicecan-group-viewer-'));
-  const config = await loadConfig({ VOICECAN_DATA_DIR: dataDir, VOICECAN_DEPLOYMENT_PROFILE: 'edge', VOICECAN_VIEWER_ALLOW_PASSWORD_CHANGE: 'false', VOICECAN_LOG_LEVEL: 'silent' });
+  const config = await loadConfig({ VOICECAN_DATA_DIR: dataDir, VOICECAN_DEPLOYMENT_PROFILE: 'edge', VOICECAN_PUBLIC_BASE_URL: 'https://device.example.test', VOICECAN_VIEWER_ALLOW_PASSWORD_CHANGE: 'false', VOICECAN_LOG_LEVEL: 'silent' });
   migrate(config); await seedDemo(config, passwords); await seedDemo(config, passwords);
   const offline = new DatabaseSync(config.databaseFile);
   offline.prepare('INSERT INTO user_groups(id,name,created_at,updated_at) VALUES(?,?,?,?)').run('group_other', 'Other group', '2026-01-01', '2026-01-01');
@@ -90,11 +90,19 @@ test('Group viewer shares recordings without business writes or Application/OAut
   assert.equal(passwordDenied.statusCode, 403); assert.equal(passwordDenied.json().code, 'PASSWORD_CHANGE_DISABLED');
   assert.equal((await app.inject({ method: 'POST', url: '/api/v1/auth/refresh', headers: viewer, payload: {} })).statusCode, 200);
 
-  const permissions = ['devices:read', 'devices:sync', 'recordings:read', 'recordings:download_link:create'];
+  const quickConnect = '/api/v1/open-platform/mcp-quick-connect';
+  assert.deepEqual((await app.inject({ url: quickConnect, headers: viewer })).json().data.remote_applications, []);
+  const permissions = ['devices:read', 'devices:sync', 'events:read', 'recordings:read', 'recordings:download_link:create', 'recordings:download_link:revoke'];
   const application = await app.inject({ method: 'POST', url: '/api/v1/open-platform/applications', headers: admin, payload: { group_id: DEMO_IDS.group, name: 'Viewer cap', channels: ['rest', 'mcp_remote'], permissions } });
   assert.equal(application.statusCode, 201, application.body); const applicationId = application.json().data.id as string;
-  const collaborator = await app.inject({ method: 'POST', url: `/api/v1/open-platform/applications/${applicationId}/collaborators`, headers: admin, payload: { user_id: DEMO_IDS.viewer, role: 'developer', reason: 'Test Group viewer upper bound' } });
+  const collaborator = await app.inject({ method: 'POST', url: `/api/v1/open-platform/applications/${applicationId}/collaborators`, headers: admin, payload: { user_id: DEMO_IDS.viewer, role: 'viewer', reason: 'Test Group viewer MCP setup' } });
   assert.equal(collaborator.statusCode, 201, collaborator.body);
+  const quickStatus = (await app.inject({ url: quickConnect, headers: viewer })).json().data;
+  assert.equal(quickStatus.can_install, false);
+  assert.deepEqual(quickStatus.remote_applications, [{
+    id: applicationId, name: 'Viewer cap', group_id: DEMO_IDS.group,
+    scopes: ['devices:read', 'events:read', 'recordings:download_link:create', 'recordings:read'],
+  }]);
   assert.equal((await app.inject({ url: `/api/v1/open-platform/applications/${applicationId}`, headers: viewer })).statusCode, 200);
   const readScopes = ['devices:read', 'recordings:read', 'recordings:download_link:create'];
   const credential = await app.inject({ method: 'POST', url: `/api/v1/open-platform/applications/${applicationId}/credentials`, headers: viewer, payload: { name: 'Read-only agent', scopes: readScopes, reason: 'test' } });
@@ -110,7 +118,7 @@ test('Group viewer shares recordings without business writes or Application/OAut
   const writeClient = await app.inject({ method: 'POST', url: `/api/v1/open-platform/applications/${applicationId}/oauth-clients`, headers: viewer, payload: { name: 'Viewer write MCP', redirect_uris: ['http://127.0.0.1/callback'], scopes: ['devices:sync'], reason: 'test' } });
   assert.equal(writeClient.statusCode, 400, writeClient.body); assert.equal(writeClient.json().code, 'INVALID_SCOPE');
   const verifier = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFG';
-  const query = { client_id: client.json().data.id, redirect_uri: 'http://127.0.0.1/callback', response_type: 'code', code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url'), resource: 'http://127.0.0.1:8787/mcp', scope: 'devices:sync' };
+  const query = { client_id: client.json().data.id, redirect_uri: 'http://127.0.0.1/callback', response_type: 'code', code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url'), resource: new URL('/mcp', config.publicBaseUrl).href, scope: 'devices:sync' };
   const consent = await app.inject({ method: 'POST', url: '/oauth/authorize', headers: viewer, payload: { request: Buffer.from(JSON.stringify(query)).toString('base64url'), approved: true } });
   assert.equal(consent.statusCode, 400, consent.body); assert.equal(consent.json().code, 'INVALID_SCOPE');
   const readConsent = await app.inject({ method: 'POST', url: '/oauth/authorize', headers: viewer, payload: { request: Buffer.from(JSON.stringify({ ...query, scope: 'recordings:read recordings:download_link:create' })).toString('base64url'), approved: true } });
