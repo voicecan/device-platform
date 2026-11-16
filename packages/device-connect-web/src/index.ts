@@ -5,7 +5,7 @@ export type { BluetoothDeviceHandle } from '@voicecan/device-web';
 import type { ProvisioningBroker, ProvisioningResult } from '@voicecan/device-web';
 import type { DeviceControl, DeviceInfo, DeviceStatus, FirmwareInstallResult, FirmwarePackage, SemanticProtocolSession, WifiConfiguration } from '@voicecan/device-core';
 import type { DeviceConnectLocale } from './protocol.js';
-import { applyMaintenanceControl } from './maintenance-control.js';
+import { bindMaintenanceCommands } from './maintenance-session.js';
 
 export * from './protocol.js';
 export type { DeviceControl } from '@voicecan/device-core';
@@ -54,21 +54,10 @@ export async function connectBoundDevice(input: { rawToken: Uint8Array; expected
     if (info.serialNumber !== input.expectedSerialNumber) throw new Error(`BLE_DEVICE_MISMATCH: Expected ${input.expectedSerialNumber}, selected ${info.serialNumber}`);
     if (!input.skipTimeSync) await session.syncTime({ unixTimeSeconds: Math.floor(Date.now() / 1_000), timezoneOffsetHours: Math.max(-12, Math.min(14, Math.trunc(-new Date().getTimezoneOffset() / 60))) }, input.signal);
     input.onStage?.('read_status');
-    let status = await session.getStatus(input.signal); const activeSession = session;
-    const refresh = async (): Promise<DeviceStatus> => { status = await activeSession.getStatus(); return status; };
+    const commands = bindMaintenanceCommands(session, await session.getStatus(input.signal), serverToken);
     return {
-      info, get status() { return status; }, device: transport.device!, ...(transport.deviceName ? { deviceName: transport.deviceName } : {}), refresh,
-      control: async (control): Promise<DeviceStatus> => {
-        await applyMaintenanceControl(activeSession, control);
-        if (control.kind === 'power' || control.kind === 'factory_reset') return status;
-        return refresh();
-      },
-      configureWifi: async (configuration): Promise<DeviceStatus> => { await activeSession.configureWifi(configuration); return refresh(); },
-      configureServer: async (wssUrl): Promise<void> => { await activeSession.configureServer({ wssUrl, token: serverToken }); },
-      installFirmware: async (firmware, onProgress, signal): Promise<FirmwareInstallResult> => {
-        return activeSession.installFirmware(firmware, onProgress, signal);
-      },
-      close: async () => { try { await activeSession.close(); } finally { serverToken.fill(0); } },
+      ...commands, info, get status() { return commands.status; },
+      device: transport.device!, ...(transport.deviceName ? { deviceName: transport.deviceName } : {}),
     };
   } catch (error) { serverToken.fill(0); if (session) await session.close().catch(() => undefined); else await transport.close().catch(() => undefined); throw error; }
 }

@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { errorCopy, LocaleContext } from './i18n.js';
+import { useContext, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api, errorMessage } from './api.js';
-import { Button } from './ui.js';
+import { Button, formatLocalDateTime } from './ui.js';
 import type { Translate } from './ui.js';
 import { bindingTaskUrl } from './navigation.js';
 
@@ -22,6 +23,7 @@ export function BindingHistory({ t, currentId, disabled, target }: { t: Translat
 }
 
 function BindingHistoryDialog({ t, currentId, disabled, onClose }: { t: Translate; currentId: string; disabled: boolean; onClose: () => void }) {
+  const locale = useContext(LocaleContext);
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const element = dialog.current;
@@ -29,13 +31,13 @@ function BindingHistoryDialog({ t, currentId, disabled, onClose }: { t: Translat
     element?.showModal();
     return () => { element?.close(); if (previous instanceof HTMLElement) previous.focus(); };
   }, []);
-  const [filter, setFilter] = useState<'unfinished' | 'all'>('unfinished');
+  const [filter, setFilter] = useState<'unfinished' | 'all' | 'archived'>('unfinished');
   const [page, setPage] = useState(0);
   const [revision, setRevision] = useState(0);
   const [result, setResult] = useState<History>();
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
-  const [opening, setOpening] = useState('');
+  const [busy, setBusy] = useState(false);
   useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
@@ -51,42 +53,60 @@ function BindingHistoryDialog({ t, currentId, disabled, onClose }: { t: Translat
     return () => { active = false; clearTimeout(timer); };
   }, [filter, page, revision, currentId]);
   const open = async (task: HistoryTask) => {
-    setOpening(task.id); setError('');
+    setBusy(true); setError('');
     try {
       await api(`/binding-intents/${encodeURIComponent(task.id)}/reopen`, { method: 'POST', body: '{}' });
       globalThis.location.assign(bindingTaskUrl(globalThis.location.href, task.id, task.binding_path).href);
-    } catch (cause) { setError(errorMessage(cause)); setOpening(''); }
+    } catch (cause) { setError(errorMessage(cause)); setBusy(false); }
   };
-  return createPortal(<dialog ref={dialog} className="binding-history-dialog" aria-labelledby="binding-history-title" aria-describedby="binding-history-description" onCancel={event => { event.preventDefault(); if (!opening) onClose(); }}>
+  const updateArchive = async (task: HistoryTask): Promise<void> => {
+    setBusy(true); setError('');
+    try {
+      await api(`/binding-intents/${encodeURIComponent(task.id)}/history`, { method: 'PATCH', body: JSON.stringify({ archived: filter !== 'archived' }) });
+      if (result?.items.length === 1) setPage((value) => Math.max(0, value - 1));
+      setRevision((value) => value + 1);
+    } catch (cause) { setError(errorMessage(cause)); }
+    finally { setBusy(false); }
+  };
+  return createPortal(<dialog ref={dialog} className="binding-history-dialog" aria-labelledby="binding-history-title" aria-describedby="binding-history-description" onCancel={event => { event.preventDefault(); if (!busy) onClose(); }}>
     <header className="binding-history-header">
       <h2 id="binding-history-title">{t('Binding task history')}</h2>
-      <Button kind="ghost" icon="close" disabled={Boolean(opening)} onClick={onClose}>{t('Close')}</Button>
+      <Button kind="ghost" icon="close" disabled={busy} onClick={onClose}>{t('Close')}</Button>
     </header>
     <div className="binding-history-content">
-    <p id="binding-history-description">{t('Tasks are saved on the platform. Reopen the original task after switching modules or refreshing. Expired app tasks require reauthorization.')}</p>
+    <p id="binding-history-description">{t('Resume unfinished tasks here. Archive old tasks to hide them from your history. You can restore them from Archived.')}</p>
     <div className="form-actions">
-      <Button kind={filter === 'unfinished' ? 'primary' : 'secondary'} disabled={Boolean(opening)} onClick={() => { setFilter('unfinished'); setPage(0); }}>{t('Unfinished tasks')}</Button>
-      <Button kind={filter === 'all' ? 'primary' : 'secondary'} disabled={Boolean(opening)} onClick={() => { setFilter('all'); setPage(0); }}>{t('All tasks')}</Button>
-      <Button kind="ghost" disabled={loading || Boolean(opening)} onClick={() => setRevision(value => value + 1)}>{t('Refresh')}</Button>
+      <Button kind={filter === 'unfinished' ? 'primary' : 'secondary'} aria-pressed={filter === 'unfinished'} disabled={busy} onClick={() => { setFilter('unfinished'); setPage(0); }}>{t('Unfinished tasks')}</Button>
+      <Button kind={filter === 'all' ? 'primary' : 'secondary'} aria-pressed={filter === 'all'} disabled={busy} onClick={() => { setFilter('all'); setPage(0); }}>{t('All tasks')}</Button>
+      <Button kind={filter === 'archived' ? 'primary' : 'secondary'} aria-pressed={filter === 'archived'} disabled={busy} onClick={() => { setFilter('archived'); setPage(0); }}>{t('Archived tasks')}</Button>
+      <Button kind="ghost" disabled={loading || busy} onClick={() => setRevision(value => value + 1)}>{t('Refresh')}</Button>
     </div>
-    {error ? <p role="alert" className="inline-alert inline-alert-error">{error}</p> : null}
+    {error ? <p role="alert" className="inline-alert inline-alert-error">{t(errorCopy(error))}</p> : null}
     {loading ? <p role="status">{t('Loading tasks…')}</p> : result?.items.length === 0 ? <p>{t('No binding tasks found.')}</p> : null}
     {result?.items.map(task => <div className="impact-note native-handoff-request" key={task.id}>
       <div className="native-handoff-request-copy">
         <strong>{task.display_name || task.serial_number || task.id}</strong>
         <p>{task.group_name} · {t(task.binding_path === 'app' ? 'Bind in native app' : 'Bind in browser')} · {t(task.status)}</p>
         <p><code>{task.id}</code>{task.serial_number ? ` · ${task.serial_number}` : ''}</p>
-        <p>{new Date(task.created_at).toLocaleString()}{Date.parse(task.expires_at) <= Date.now() && !['completed', 'canceled'].includes(task.status) ? ` · ${t('Expired')}` : ''}</p>
-        {task.failure_code ? <p>{task.failure_code}</p> : null}
+        <p>{formatLocalDateTime(task.created_at, locale)}{Date.parse(task.expires_at) <= Date.now() && !['completed', 'canceled'].includes(task.status) ? ` · ${t('Expired')}` : ''}</p>
+        {task.failure_code ? <p>
+          {task.failure_code === 'AUTHENTICATION_REJECTED' ? <>{t('The device rejected Bluetooth authentication')} · </> : null}
+          <code>{task.failure_code}</code>
+        </p> : null}
       </div>
-      <Button disabled={disabled || Boolean(opening) || task.id === currentId} onClick={() => void open(task)}>
-        {t(task.id === currentId ? 'Current task' : ['completed', 'canceled'].includes(task.status) ? 'View task' : 'Resume task')}
-      </Button>
+      <div className="binding-history-row-actions">
+        {filter !== 'archived' ? <Button disabled={disabled || busy || task.id === currentId} onClick={() => void open(task)}>
+          {t(task.id === currentId ? 'Current task' : ['completed', 'canceled'].includes(task.status) ? 'View task' : 'Resume task')}
+        </Button> : null}
+        <Button kind="ghost" disabled={busy} onClick={() => void updateArchive(task)}>
+          {t(filter === 'archived' ? 'Restore to history' : 'Archive task')}
+        </Button>
+      </div>
     </div>)}
     {result && result.total_count > 10 ? <nav className="table-pagination" aria-label={t('Pagination')}>
-      <Button kind="ghost" disabled={page === 0 || loading || Boolean(opening)} onClick={() => setPage(value => value - 1)}>{t('Previous')}</Button>
+      <Button kind="ghost" disabled={page === 0 || loading || busy} onClick={() => setPage(value => value - 1)}>{t('Previous')}</Button>
       <span>{t('Page {page} of {total}', { page: page + 1, total: Math.ceil(result.total_count / 10) })}</span>
-      <Button kind="ghost" disabled={(page + 1) * 10 >= result.total_count || loading || Boolean(opening)} onClick={() => setPage(value => value + 1)}>{t('Next')}</Button>
+      <Button kind="ghost" disabled={(page + 1) * 10 >= result.total_count || loading || busy} onClick={() => setPage(value => value + 1)}>{t('Next')}</Button>
     </nav> : null}
     </div>
   </dialog>, document.body);

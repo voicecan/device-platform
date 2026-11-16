@@ -37,34 +37,59 @@ function BindingOwnership({ value, onChange, locked, t }: { value: string; onCha
   </Field>;
 }
 
-export function BindingPreparation({ onNavigateDevice, t, appPath, localBluetooth, pathLocked, locked, groupId, setGroupId, serial, setSerial, deviceWsUrl, setDeviceWsUrl, candidates, preparedIntent, expired, canExportBackup, networkMode, setNetworkMode, ready, busy, settingsError, onRetrySettings, onChoosePath, onStart }: {
-  onNavigateDevice: (id: string) => void; t: Translate; appPath: boolean; localBluetooth: boolean; pathLocked: boolean; locked: boolean;
+const bindingAddressHelp: Readonly<Record<string, string>> = {
+  INVALID_DEVICE_WS_URL: 'Enter a WebSocket address that the device can reach, such as the server’s local network address or a public domain.',
+  DEVICE_WS_LOOPBACK: 'This address only works on the server computer. Choose a detected local network address or enter the device gateway address.',
+  DEVICE_WS_LISTENER_UNREACHABLE: 'The server is only listening on another address. On the server computer, set VOICECAN_HOST to 0.0.0.0 and restart the service, or enter a reachable gateway address.',
+  DEVICE_WS_ADDRESS_UNAVAILABLE: 'No local network address was detected. Connect the server computer to the device’s network, then check again, or enter a device gateway address.',
+  SERVER_ONLINE_TIMEOUT: 'The server could not confirm the device connection. Connect the device and server computer to the same network and check for firewall or guest network restrictions, then start a new binding.',
+  BINDING_EXPIRED: 'This task authorization has expired. Start a new task to continue. The saved device credential and recordings are preserved.',
+};
+
+export function BindingServerIssue({ t, issue, onRetry, onRebind, activeNativeTask }: { t: Translate; issue?: string | null; onRetry?: () => void; onRebind?: () => void; activeNativeTask?: boolean }) {
+  return <div className="inline-alert inline-alert-error" role="alert">
+    <p>{t(bindingAddressHelp[issue ?? ''] ?? 'Could not prepare the server connection. Try again.')}</p>
+    {activeNativeTask ? <p>{t('Stop the current attempt in the app before starting a new binding.')}</p> : null}
+    {onRebind ? <Button kind="secondary" onClick={onRebind}>{t('Bind again with a new address')}</Button> : null}
+    {onRetry ? <Button kind="secondary" onClick={onRetry}>{t('Check server address again')}</Button> : null}
+  </div>;
+}
+
+export function BindingPreparation({ onNavigateDevice, t, appPath, localBluetooth, locked, groupId, setGroupId, serial, setSerial, deviceWsUrl, setDeviceWsUrl, candidates, preparedIntent, reviewAddress, canExportBackup, networkMode, setNetworkMode, ready, busy, settingsError, addressIssue, onRetrySettings, onRebind, onStart }: {
+  onNavigateDevice: (id: string) => void; t: Translate; appPath: boolean; localBluetooth: boolean; locked: boolean;
   groupId: string; setGroupId: (value: string) => void; serial: string; setSerial: (value: string) => void;
   deviceWsUrl: string; setDeviceWsUrl: (value: string) => void; candidates: readonly DeviceWsCandidate[];
-  preparedIntent: boolean; expired: boolean; canExportBackup: boolean; networkMode: 'ask' | 'existing'; setNetworkMode: (value: 'ask' | 'existing') => void;
-  ready: boolean; busy: boolean; settingsError: boolean; onRetrySettings: () => void;
-  onChoosePath: (path: 'web' | 'app') => void; onStart: () => void;
+  preparedIntent: boolean; reviewAddress: boolean; canExportBackup: boolean; networkMode: 'ask' | 'existing'; setNetworkMode: (value: 'ask' | 'existing') => void;
+  ready: boolean; busy: boolean; settingsError: boolean; addressIssue?: string | null; onRetrySettings: () => void;
+  onRebind: (() => void) | undefined;
+  onStart: () => void;
 }) {
+  const advancedOptions = useRef<HTMLDetailsElement>(null);
+  const needsServerAddress = Boolean(addressIssue) || reviewAddress;
+  useEffect(() => {
+    if (needsServerAddress && advancedOptions.current) advancedOptions.current.open = true;
+  }, [needsServerAddress]);
+
   return <section className="flow-stage binding-preparation">
     <header className="binding-intro"><h2>{t('Add a new device')}</h2><p>{t('Turn on your device and keep it nearby. We will guide you through the network setup.')}</p></header>
     <form className="provision-form binding-form" onSubmit={(event) => event.preventDefault()}>
       <BindingOwnership value={groupId} onChange={setGroupId} locked={locked} t={t}/>
-      {expired ? <p className="inline-alert" role="status">{t('This task authorization has expired. Start a new task to continue. The saved device credential and recordings are preserved.')}</p> : null}
-      {settingsError ? <div className="inline-alert inline-alert-error" role="alert"><p>{t('Could not prepare the server connection. Try again.')}</p><Button kind="secondary" onClick={onRetrySettings}>{t('Try again')}</Button></div> : null}
-      <details className="binding-options"><summary>{t('Advanced options and diagnostics')}</summary>
-      {!pathLocked ? <details className="binding-options"><summary>{t('Use another connection method')}</summary><div className="binding-paths"><button type="button" className={`binding-path ${!appPath ? 'is-selected' : ''}`} aria-pressed={!appPath} onClick={() => onChoosePath('web')}><strong>{t('Bind in browser')}</strong><span>{t('Select the device and configure its network in the browser.')}</span></button><button type="button" className={`binding-path ${appPath ? 'is-selected' : ''}`} aria-pressed={appPath} onClick={() => onChoosePath('app')}><strong>{t('Bind in native app')}</strong><span>{t('Use an installed Voicecan Connect app on your phone.')}</span></button></div></details> : null}
-      <details className="binding-options" open={!settingsError && !deviceWsUrl && ready ? true : undefined}>
-        <summary>{t('Advanced settings')}</summary>
-        <div className="binding-advanced">
-          <Field id="provision-sn" label={t('Expected serial (optional)')} hint={t('Use the serial printed on the device to reduce nearby-device mistakes.')} value={serial} onChange={setSerial} disabled={locked}/>
-          {!preparedIntent ? <DeviceWsCandidatePicker candidates={candidates} value={deviceWsUrl} onChange={setDeviceWsUrl} t={t} canExportBackup={canExportBackup} showBackupWarning={false}/> : null}
-          <Field id="provision-device-ws-url" label={t('Device WebSocket URL')} hint={t('Use an address reachable from the device network, for example a LAN IP or public domain.')} type="url" value={deviceWsUrl} onChange={setDeviceWsUrl} required disabled={locked}/>
-          {appPath && !preparedIntent ? <Field id="app-network-mode" label={t('Network setup in app')}><Select id="app-network-mode" value={networkMode} ariaLabel={t('Network setup in app')} options={[{ value: 'ask', label: t('Configure Wi-Fi in app') }, { value: 'existing', label: t('Use the device existing network') }]} onChange={(value) => setNetworkMode(value === 'existing' ? 'existing' : 'ask')}/></Field> : null}
+      {settingsError || addressIssue ? <BindingServerIssue t={t} issue={addressIssue ?? null} onRetry={onRetrySettings}/> : null}
+      <div className="binding-start-actions"><Button id={appPath ? 'prepare-native-binding' : 'create-provision'} icon={appPath ? 'device' : 'provision'} disabled={busy || !groupId || !deviceWsUrl.trim() || !ready || Boolean(addressIssue)} onClick={onStart}>{t(busy ? 'Preparing connection…' : appPath ? 'Continue on phone' : localBluetooth ? 'Connect Bluetooth' : 'Open connection page')}</Button><p>{t('Backup and server setup run automatically. Keep this page open until connected.')}</p></div>
+      <details className="binding-options" ref={advancedOptions}>
+        <summary>{t('Advanced options and diagnostics')}</summary>
+        <div className="binding-options-panel">
+          <section className="binding-option-section">
+            <h3>{t('Advanced settings')}</h3>
+            <Field id="provision-sn" label={t('Expected serial (optional)')} hint={t('Use the serial printed on the device to reduce nearby-device mistakes.')} value={serial} onChange={setSerial} disabled={locked}/>
+            {!preparedIntent ? <DeviceWsCandidatePicker candidates={candidates} value={deviceWsUrl} onChange={setDeviceWsUrl} t={t} canExportBackup={canExportBackup} showBackupWarning={false}/> : null}
+            <Field id="provision-device-ws-url" label={t('Device WebSocket URL')} hint={t('Use an address reachable from the device network, for example a LAN IP or public domain.')} type="url" value={deviceWsUrl} onChange={setDeviceWsUrl} required disabled={locked}/>
+            {onRebind ? <Button kind="secondary" onClick={onRebind}>{t('Bind again with a new address')}</Button> : null}
+            {appPath && !preparedIntent ? <Field id="app-network-mode" label={t('Network setup in app')}><Select id="app-network-mode" value={networkMode} ariaLabel={t('Network setup in app')} options={[{ value: 'ask', label: t('Configure Wi-Fi in app') }, { value: 'existing', label: t('Use the device existing network') }]} onChange={(value) => setNetworkMode(value === 'existing' ? 'existing' : 'ask')}/></Field> : null}
+          </section>
+          <CredentialBackupWarning t={t} canExport={canExportBackup} showDetails/>
         </div>
       </details>
-      <CredentialBackupWarning t={t} canExport={canExportBackup}/>
-      </details>
-      <div className="binding-start-actions"><Button id={appPath ? 'prepare-native-binding' : 'create-provision'} icon={appPath ? 'device' : 'provision'} disabled={busy || !groupId || !deviceWsUrl.trim() || !ready} onClick={onStart}>{t(busy ? 'Preparing connection…' : expired ? 'Start a new binding task' : appPath ? 'Continue on phone' : localBluetooth ? 'Connect Bluetooth' : 'Open connection page')}</Button><p>{t('Backup and server setup run automatically. Keep this page open until connected.')}</p></div>
     </form>
   </section>;
 }

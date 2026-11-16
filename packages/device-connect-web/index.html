@@ -1,26 +1,33 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="referrer" content="no-referrer">
-    <title>Voicecan 设备连接</title>
+    <title>Voicecan Device Binding</title>
   </head>
   <body>
     <main class="connect-shell">
       <header class="connect-header">
         <a class="brand" href="./" aria-label="Voicecan"><span>V○</span><strong>Voicecan</strong></a>
-        <span id="connection-state" class="state-pill">等待管理端连接</span>
+        <div class="connect-header-controls">
+          <span id="connection-state" class="state-pill" role="status">Waiting for Admin</span>
+          <select id="connect-language" class="connect-language" aria-label="Language">
+            <option lang="en" value="en">English</option>
+            <option lang="zh-CN" value="zh-CN">中文</option>
+          </select>
+        </div>
       </header>
       <section class="connect-intro">
         <p id="connect-eyebrow" class="eyebrow">SECURE DEVICE CONNECTOR</p>
-        <h1 id="connect-title">在这台电脑上连接附近设备</h1>
-        <p id="connect-description">蓝牙操作只发生在当前浏览器。授权和设备归属仍由你的 Voicecan Platform 决定。</p>
+        <h1 id="connect-title">Bind a nearby device on this computer</h1>
+        <p id="connect-description">Bluetooth runs only in this browser. Your Voicecan platform controls authorization and device ownership.</p>
       </section>
+      <p id="connection-error" class="connect-error" role="alert" hidden></p>
       <section id="connect-mount" class="connect-mount" aria-live="polite">
-        <div class="waiting-card"><span class="spinner"></span><div><h2 id="waiting-title">正在建立安全会话</h2><p id="waiting-description">请从 Voicecan 管理端打开此页面。</p></div></div>
+        <div class="waiting-card"><span class="spinner" aria-hidden="true"></span><div><h2 id="waiting-title">Establishing a secure session</h2><p id="waiting-description">Open this page from Voicecan Admin.</p></div></div>
       </section>
-      <footer id="connect-footer">一次性会话 · 凭证不写入 URL · 无第三方脚本</footer>
+      <footer id="connect-footer">One-time session · No credentials in URLs · No third-party scripts</footer>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

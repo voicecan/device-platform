@@ -42,7 +42,6 @@ test('React Admin preserves guarded lifecycle, Open Platform, inspector, and end
   assert.match(workspaces, /device_ws_urls/);
   assert.match(bindingPreparation, /DeviceWsCandidatePicker candidates=\{candidates\}/);
   assert.match(workspaces, /candidates=\{deviceWsCandidates\}/);
-  assert.match(workspaces, /setDeviceWsUrl\(\(currentUrl\) => currentUrl \|\| settings\.preferred_device_ws_url\)/);
   assert.match(ui, /aria-pressed=\{value === candidate\.url\}/);
   assert.match(ui, /recovery-backup/);
   assert.match(ui, /Recovery backup is automatic/);
@@ -61,7 +60,6 @@ test('React Admin preserves guarded lifecycle, Open Platform, inspector, and end
   assert.match(implementation, /Runtime capacity policy/);
   assert.match(implementation, /save-storage-settings/);
   assert.match(implementation, /driver_change_requires_restart/);
-  assert.match(app, /Use user groups to assign devices and recordings to a shared access boundary/);
   assert.match(deviceIntegration, /device_ws_url/);
   assert.match(deviceIntegration, /observeOnline/);
   assert.match(deviceIntegration, /const provisioningStatusPollMs = 1_000/);
@@ -73,8 +71,9 @@ test('React Admin preserves guarded lifecycle, Open Platform, inspector, and end
   assert.match(deviceIntegration, /onAlreadyClaimed/);
   assert.match(deviceIntegration, /resolveAccessibleClaimedDeviceId/);
   assert.match(deviceIntegration, /api<Array<Readonly<Record<string, unknown>>>>\('\/devices'\)/);
-  assert.match(deviceManagement, /if \(requested\)[\s\S]*requested !== deviceId/);
-  assert.match(deviceManagement, /currentDeviceOptions\(items, current\)/);
+  assert.match(app, /readDeviceWorkspace\(params\)/);
+  assert.match(app, /<DeviceManagement key=\{deviceId\} deviceId=\{deviceId\} page=\{devicePage\}/);
+  assert.match(deviceManagement, /<RecordingLibrary deviceId=\{deviceId\}/);
   assert.match(deviceIntegration, /Voicecan Provisioning/);
   assert.match(deviceIntegration, /compact: true/);
   assert.doesNotMatch(deviceIntegration, /bleNamePrefix/);
@@ -82,14 +81,14 @@ test('React Admin preserves guarded lifecycle, Open Platform, inspector, and end
   assert.match(deviceIntegration, /new MessageChannel\(\)/);
   assert.match(deviceIntegration, /globalThis\.open\('about:blank'[^]*await createGrant\(\)/);
   assert.match(workspaces, /connector_origin: new URL\(connectorUrl\)\.origin/);
-  assert.match(deviceIntegration, /当前管理页不是安全上下文/);
-  assert.match(deviceIntegration, /当前浏览器没有提供 Web Bluetooth/);
-  assert.match(deviceIntegration, /重新打开配对页/);
+  assert.match(deviceIntegration, /This Admin page is not a secure context/);
+  assert.match(deviceIntegration, /This browser does not provide Web Bluetooth/);
+  assert.match(deviceIntegration, /Reopen pairing page/);
   assert.match(deviceIntegration, /reusableGrantRef/);
   assert.match(deviceIntegration, /event\.origin !== publicUrl\.origin/);
   assert.match(deviceIntegration, /popup\.postMessage\(init, publicUrl\.origin/);
   assert.match(app, /decodeConnectCallback/);
-  assert.match(app, /url\.searchParams\.set\('device', deviceId\)/);
+  assert.match(app, /devicePageUrl\(globalThis\.location\.href, deviceId\)/);
   assert.match(app, /onNavigateDevice=\{selectDevice\}/);
   assert.match(app, /voicecan\.connect\.state/);
   assert.match(app, /\/provisioning-sessions\/\$\{encodeURIComponent\(pendingConnectReturn\.provisioningSessionId\)\}/);
@@ -98,8 +97,7 @@ test('React Admin preserves guarded lifecycle, Open Platform, inspector, and end
   assert.doesNotMatch(connectPage, /provisioning_token|localStorage/);
   assert.match(implementation, /startProvisioning/);
   assert.match(bindingPreparation, /selectBindingGroup/);
-  assert.match(bindingPreparation, /Bind in browser/);
-  assert.match(bindingPreparation, /Bind in native app/);
+  assert.match(workspaces, /binding-method-switch[\s\S]*Bind in browser[\s\S]*Bind in native app/);
   assert.match(nativeHandoff, /Apple App Store/);
   assert.match(nativeHandoff, /Google Play/);
   assert.match(nativeHandoff, /Android APK/);

@@ -4,7 +4,7 @@ import { DEVICE_CONNECT_PROTOCOL, mountDeviceConnector, randomConnectValue } fro
 import type { DeviceConnectInit, DeviceConnectReady, DeviceConnectRequest, DeviceConnectResponse } from '@voicecan/device-connect-web';
 import type { ProvisioningBroker } from '@voicecan/device-web';
 import { api } from './api.js';
-import type { Locale } from './i18n.js';
+import { errorCopy, translate, type Locale } from './i18n.js';
 import { Button } from './ui.js';
 
 type ClaimState = { provisioningSessionId: string; continuationToken: string };
@@ -131,24 +131,30 @@ export function EmbeddedDeviceProvisioner({ deviceWsUrl, bleServiceUuid, locale,
   const mountRef = useRef<HTMLDivElement>(null);
   const deviceWsUrlRef = useRef(deviceWsUrl);
   deviceWsUrlRef.current = deviceWsUrl;
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
+  const updateConnectorLocale = useRef<(value: Locale) => void>(undefined);
   const [loading, setLoading] = useState(true);
+  useEffect(() => { updateConnectorLocale.current?.(locale); }, [locale]);
   useEffect(() => {
     const events = forwardProvisioningEvents(() => callbacks.current);
     let active = true; let activeGrant = ''; let destroy: (() => void) | undefined; let redirecting = false;
     const mount = mountRef.current;
     if (!mount || !bleServiceUuid) return;
     provisioningDebug('Mounting embedded device connector', { custom_device_ws_url: Boolean(deviceWsUrl) });
-    void mountDeviceConnector({ mount, broker: localBroker(() => activeGrant, () => deviceWsUrlRef.current, (deviceId) => { redirecting = true; events.onAlreadyClaimed(deviceId); }, () => { activeGrant = ''; }), locale, coreModuleUrl: '/sdk/private/semantic_core.js', compact: true, bleServiceUuid, onProvisioned: events.onProvisioned, onError: (error) => { if (!redirecting) events.onError(error); } }).then((connector) => {
+    void mountDeviceConnector({ mount, broker: localBroker(() => activeGrant, () => deviceWsUrlRef.current, (deviceId) => { redirecting = true; events.onAlreadyClaimed(deviceId); }, () => { activeGrant = ''; }), locale: localeRef.current, coreModuleUrl: '/sdk/private/semantic_core.js', compact: true, bleServiceUuid, onProvisioned: events.onProvisioned, onError: (error) => { if (!redirecting) events.onError(error); } }).then((connector) => {
       if (!active) { connector.destroy(); return; }
+      connector.element.locale = localeRef.current;
+      updateConnectorLocale.current = (value) => { connector.element.locale = value; };
       const stepListener = (event: Event) => events.onStepChange(Number((event as CustomEvent).detail));
       connector.element.addEventListener('stepchange', stepListener);
       destroy = () => { connector.element.removeEventListener('stepchange', stepListener); connector.destroy(); };
       registerStart(async (createGrant) => connector.element.startProvisioning(async () => { const created = await createGrant(); activeGrant = created.provisioning_token; return activeGrant; }));
       setLoading(false);
     }).catch(events.onError);
-    return () => { active = false; registerStart(undefined); activeGrant = ''; destroy?.(); };
-  }, [bleServiceUuid, locale]);
-  return <div className="embedded-device-flow" hidden={hidden}><div ref={mountRef}/>{loading ? <div className="loading-panel" role="status"><span className="spinner"/><span>{locale === 'zh-CN' ? '正在加载设备运行时…' : 'Loading device runtime…'}</span></div> : null}</div>;
+    return () => { active = false; registerStart(undefined); updateConnectorLocale.current = undefined; activeGrant = ''; destroy?.(); };
+  }, [bleServiceUuid]);
+  return <div className="embedded-device-flow" hidden={hidden}><div ref={mountRef}/>{loading ? <div className="loading-panel" role="status"><span className="spinner"/><span>{translate(locale, 'Loading device runtime…')}</span></div> : null}</div>;
 }
 
 export function RemoteDeviceProvisioner({ deviceWsUrl, bleServiceUuid, connectorUrl, locale, hidden, registerStart, onProvisioned, onAlreadyClaimed }: {
@@ -161,16 +167,19 @@ export function RemoteDeviceProvisioner({ deviceWsUrl, bleServiceUuid, connector
   onProvisioned: () => void;
   onAlreadyClaimed: (deviceId: string) => void;
 }) {
-  const [status, setStatus] = useState(locale === 'zh-CN' ? '请在有蓝牙的电脑上继续' : 'Continue on a computer with Bluetooth');
+  const [status, setStatus] = useState('Continue on a computer with Bluetooth');
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
+  const t = (message: string) => translate(locale, message);
   const cleanupRef = useRef<() => void>(() => undefined);
   const createGrantRef = useRef<CreateProvisioningGrant | undefined>(undefined);
   const reusableGrantRef = useRef<ProvisioningGrant | undefined>(undefined);
   const reopenRef = useRef<() => void>(() => undefined);
   const bluetoothUnavailableReason = !globalThis.isSecureContext
-    ? (locale === 'zh-CN' ? '当前管理页不是安全上下文。浏览器只允许 HTTPS 或本机回环地址调用 Web Bluetooth。' : 'This Admin page is not a secure context. Browsers only allow Web Bluetooth on HTTPS or loopback addresses.')
+    ? 'This Admin page is not a secure context. Browsers only allow Web Bluetooth on HTTPS or loopback addresses.'
     : (typeof navigator === 'undefined' || !('bluetooth' in navigator))
-      ? (locale === 'zh-CN' ? '当前浏览器没有提供 Web Bluetooth，请改用支持该功能的 Chromium 浏览器。' : 'This browser does not provide Web Bluetooth. Use a Chromium browser that supports it.')
-      : (locale === 'zh-CN' ? '当前管理环境无法直接调用 Web Bluetooth，因此需要使用安全配对页。' : 'This Admin environment cannot call Web Bluetooth directly, so the secure pairing page is required.');
+      ? 'This browser does not provide Web Bluetooth. Use a Chromium browser that supports it.'
+      : 'This Admin environment cannot call Web Bluetooth directly, so the secure pairing page is required.';
   useEffect(() => {
     const openConnector = async (createGrant: CreateProvisioningGrant, reuseGrant: boolean): Promise<void> => {
       cleanupRef.current();
@@ -178,8 +187,8 @@ export function RemoteDeviceProvisioner({ deviceWsUrl, bleServiceUuid, connector
       try { publicUrl = new URL(connectorUrl); } catch { throw new Error('DEVICE_CONNECT_URL_INVALID'); }
       if (publicUrl.protocol !== 'https:' && !(publicUrl.protocol === 'http:' && ['127.0.0.1', 'localhost', '::1'].includes(publicUrl.hostname))) throw new Error('DEVICE_CONNECT_URL_MUST_BE_HTTPS');
       const popup = globalThis.open('about:blank', 'voicecan-device-connect', 'popup,width=1040,height=820');
-      if (!popup) throw new Error(locale === 'zh-CN' ? '浏览器阻止了连接页面，请允许弹出窗口后重试。' : 'The browser blocked the connector window. Allow popups and try again.');
-      setStatus(locale === 'zh-CN' ? '正在打开安全配对页…' : 'Opening the secure pairing page…');
+      if (!popup) throw new Error('The browser blocked the connector window. Allow popups and try again.');
+      setStatus('Opening the secure pairing page…');
       let created = reuseGrant && reusableGrantRef.current && Date.parse(reusableGrantRef.current.expires_at) > Date.now() ? reusableGrantRef.current : undefined;
       try { created ??= await createGrant(); } catch (error) { popup.close(); throw error; }
       reusableGrantRef.current = created;
@@ -221,7 +230,7 @@ export function RemoteDeviceProvisioner({ deviceWsUrl, bleServiceUuid, connector
           if (request.payload.sessionId !== sessionId || request.payload.state !== state) throw new Error('DEVICE_CONNECT_STATE_INVALID');
           const provisioningSessionId = String(request.payload.provisioningSessionId ?? ''); const claim = claims.get(provisioningSessionId);
           if (!claim || request.payload.deviceId !== claim.deviceId) throw new Error('PROVISIONING_SESSION_MISSING');
-          onProvisioned(); setStatus(locale === 'zh-CN' ? '设备绑定流程已完成' : 'Device binding completed');
+          onProvisioned(); setStatus('Device binding completed');
           return { accepted: true };
         }
         throw new Error('DEVICE_CONNECT_METHOD_NOT_ALLOWED');
@@ -236,24 +245,35 @@ export function RemoteDeviceProvisioner({ deviceWsUrl, bleServiceUuid, connector
         if (connected || event.source !== popup || event.origin !== publicUrl.origin || event.data?.type !== 'voicecan-connect:ready' || event.data.version !== DEVICE_CONNECT_PROTOCOL) return;
         connected = true;
         provisioningDebug('Remote connector secure channel established', { connector_origin: publicUrl.origin });
-        const init: DeviceConnectInit = { type: 'voicecan-connect:init', version: DEVICE_CONNECT_PROTOCOL, sessionId, state, locale, callbackUrl: globalThis.location.href.split('#')[0]!, expiresAt, bleServiceUuid };
+        const init: DeviceConnectInit = { type: 'voicecan-connect:init', version: DEVICE_CONNECT_PROTOCOL, sessionId, state, locale: localeRef.current, callbackUrl: globalThis.location.href.split('#')[0]!, expiresAt, bleServiceUuid };
         popup.postMessage(init, publicUrl.origin, [channel.port2]);
-        setStatus(locale === 'zh-CN' ? '安全连接已建立，请在新窗口选择设备' : 'Secure channel established. Select the device in the new window.');
+        setStatus('Secure channel established. Select the device in the new window.');
       };
       globalThis.addEventListener('message', onReady);
       cleanupRef.current = () => { globalThis.removeEventListener('message', onReady); channel.port1.close(); };
       publicUrl.hash = `session=${encodeURIComponent(sessionId)}`;
+      publicUrl.searchParams.set('lang', localeRef.current);
       popup.location.replace(publicUrl.href);
     };
     const startConnector = async (createGrant: CreateProvisioningGrant): Promise<void> => { createGrantRef.current = createGrant; await openConnector(createGrant, false); };
     reopenRef.current = () => {
       const createGrant = createGrantRef.current;
       if (!createGrant) return;
-      void openConnector(createGrant, true).catch((error) => setStatus(error instanceof Error ? error.message : String(error)));
+      void openConnector(createGrant, true).catch((error) => setStatus(errorCopy(error instanceof Error ? error.message : String(error))));
     };
     registerStart(startConnector);
     return () => { registerStart(undefined); reopenRef.current = () => undefined; cleanupRef.current(); };
-  }, [bleServiceUuid, connectorUrl, deviceWsUrl, locale]);
+  }, [bleServiceUuid, connectorUrl, deviceWsUrl]);
 
-  return <div className="remote-connect-card" hidden={hidden}><div className="device-visual"><span className="device-body"><span className="device-body-logo">V○</span></span><span className="connection-ring"/></div><div><span className="status-pill status-warning">{locale === 'zh-CN' ? '当前环境无法直接使用蓝牙' : 'Bluetooth unavailable in this environment'}</span><h3>{locale === 'zh-CN' ? '已打开安全设备绑定页' : 'Secure device binding page opened'}</h3><p className="remote-connect-reason"><strong>{locale === 'zh-CN' ? '为什么需要打开新页面？' : 'Why is a new page required?'}</strong>{bluetoothUnavailableReason}</p><p>{locale === 'zh-CN' ? 'Platform 将通过一次性内存通道处理授权，设备绑定凭证不会发送到公网服务；网络配置仅是绑定流程中的可选步骤。' : 'Platform uses a one-time in-memory channel for authorization. The device binding grant is never sent to the public service; network setup is only one optional step in the binding flow.'}</p><p className="hint">{status}</p><Button icon="provision" onClick={() => reopenRef.current()}>{locale === 'zh-CN' ? '重新打开配对页' : 'Reopen pairing page'}</Button></div></div>;
+  return <div className="remote-connect-card" hidden={hidden}>
+    <div className="device-visual"><span className="device-body"><span className="device-body-logo">V○</span></span><span className="connection-ring"/></div>
+    <div>
+      <span className="status-pill status-warning">{t('Bluetooth unavailable in this environment')}</span>
+      <h3>{t('Secure device binding page opened')}</h3>
+      <p className="remote-connect-reason"><strong>{t('Why is a new page required?')}</strong>{t(bluetoothUnavailableReason)}</p>
+      <p>{t('The platform authorizes the connection through a temporary channel in memory. The binding grant stays off the public service. Configure the network only if the device needs it.')}</p>
+      <p className="hint" role="status">{t(status)}</p>
+      <Button icon="provision" onClick={() => reopenRef.current()}>{t('Reopen pairing page')}</Button>
+    </div>
+  </div>;
 }

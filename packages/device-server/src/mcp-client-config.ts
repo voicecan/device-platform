@@ -1,9 +1,33 @@
+import { createHash } from 'node:crypto';
 import type { McpEntry } from './mcp-local-install.js';
-export const quickMcpClients = ['openclaw', 'codex', 'claude', 'workbuddy', 'generic'] as const;
+export const quickMcpClients = ['openclaw', 'codex', 'claude', 'claude_code', 'deepseek_harness', 'workbuddy', 'generic'] as const;
 export type QuickMcpClient = typeof quickMcpClients[number];
 const quote = (value: string): string => "'" + value.replaceAll("'", "'\\''") + "'";
+
+/** Derive a stable client entry name from the canonical MCP endpoint and access level. */
+export function mcpServerName(endpoint: URL, access: 'metadata' | 'recordings'): string {
+  const hostname = endpoint.hostname.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname);
+  const label = local && endpoint.port ? endpoint.port : hostname.slice(0, 8) || 'server';
+  const addressId = createHash('sha256').update(endpoint.href).digest('hex').slice(0, 12);
+  return `voicecan_${label}_${addressId}${access === 'recordings' ? '_audio' : ''}`;
+}
+
 /** The entry contains a local credential file reference, never the credential itself. */
 export function clientConfiguration(client: QuickMcpClient, entry: McpEntry, name = 'voicecan_elio') {
+  if (client === 'deepseek_harness') {
+    const serverName = name.slice(0, 32);
+    const configuration = [
+      `- id: ${JSON.stringify(`mcp-${serverName}`)}`,
+      '  name: "@deepseek-ai/dsh-mcp-client"',
+      '  config:',
+      `    serverName: ${JSON.stringify(serverName)}`,
+      '    transport: stdio',
+      `    command: ${JSON.stringify(entry.command)}`,
+      `    args: ${JSON.stringify(entry.args)}`,
+    ].join('\n') + '\n';
+    return { configuration, install_command: null, verify_command: null, server_name: serverName };
+  }
   // OpenClaw stdio servers are command plus args. `openclaw mcp add` does not
   // write transport, and some released validators reject transport: "stdio".
   const openclawServer = { command: entry.command, args: entry.args, enabled: true };
@@ -11,6 +35,7 @@ export function clientConfiguration(client: QuickMcpClient, entry: McpEntry, nam
     ? `[mcp_servers.${name}]\ncommand = ${JSON.stringify(entry.command)}\nargs = ${JSON.stringify(entry.args)}\n`
     : JSON.stringify(client === 'openclaw' ? { mcp: { servers: { [name]: openclawServer } } } : { mcpServers: { [name]: entry } }, null, 2);
   const command = client === 'codex' ? ['codex', 'mcp', 'add', name, '--', entry.command, ...entry.args]
+    : client === 'claude_code' ? ['claude', 'mcp', 'add', '--scope', 'user', '--transport', 'stdio', name, '--', entry.command, ...entry.args]
     : client === 'openclaw' ? ['openclaw', 'mcp', 'add', name, '--command', entry.command, ...entry.args.map((arg) => `--arg=${arg}`)] : null;
   return { configuration, install_command: command?.map(quote).join(' ') ?? null,
     verify_command: client === 'openclaw' ? ['openclaw', 'mcp', 'doctor', name, '--probe'].map(quote).join(' ') : null,
@@ -18,7 +43,7 @@ export function clientConfiguration(client: QuickMcpClient, entry: McpEntry, nam
 }
 
 /** Remote HTTP instructions. Scopes are explicit so clients do not request every advertised permission. */
-export function remoteClientConfiguration(client: QuickMcpClient, url: string, scopes: readonly string[], name = 'voicecan') {
+export function remoteClientConfiguration(client: Exclude<QuickMcpClient, 'deepseek_harness'>, url: string, scopes: readonly string[], name = 'voicecan') {
   const scopeList = scopes.join(' ');
   if (client === 'codex') {
     return {
@@ -36,6 +61,16 @@ export function remoteClientConfiguration(client: QuickMcpClient, url: string, s
       install_command: install.map(quote).join(' '),
       login_command: ['openclaw', 'mcp', 'login', name].map(quote).join(' '),
       verify_command: ['openclaw', 'mcp', 'doctor', name, '--probe'].map(quote).join(' '),
+      server_name: name,
+    };
+  }
+  if (client === 'claude_code') {
+    const entry = { type: 'http', url, oauth: { scopes: scopeList } };
+    return {
+      configuration: JSON.stringify({ mcpServers: { [name]: entry } }, null, 2),
+      install_command: ['claude', 'mcp', 'add-json', '--scope', 'user', name, JSON.stringify(entry)].map(quote).join(' '),
+      login_command: null,
+      verify_command: null,
       server_name: name,
     };
   }

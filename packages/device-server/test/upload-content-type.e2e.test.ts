@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -22,8 +22,7 @@ test('device upload accepts audio/lc3 and bodies larger than the JSON body limit
   const app = await buildServer(config);
   t.after(async () => { await app.close(); await rm(dataDir, { recursive: true, force: true }); });
 
-  const setupToken = (await readFile(join(dataDir, 'setup-token'), 'utf8')).trim();
-  const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { setup_token: setupToken, username: 'admin', password: 'correct horse battery staple' } });
+  const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { username: 'admin', password: 'correct horse battery staple' } });
   assert.equal(setup.statusCode, 201, setup.body);
   const groupId = setup.json().data.group_id as string;
 

@@ -41,6 +41,46 @@ export class FilesystemStorage {
     this.#progress.delete(fileId);
   }
 
+  /**
+   * Move a finished partial into the immutable object slot. A repeated commit for
+   * a recording the server already stores is not a failure when the bytes match:
+   * the Device re-sent a file. Different bytes must never be merged into the same
+   * object, so they surface as IMMUTABLE_OBJECT_CONFLICT for the caller to record
+   * against that recording only.
+   */
+  async #commitPartial(partialPath: string, finalPath: string, locator: string, size: number, sha256: string): Promise<StoredFile> {
+    let exists = true;
+    try { await stat(finalPath); } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') exists = false;
+      else throw error;
+    }
+    if (!exists) {
+      await rename(partialPath, finalPath);
+      return { locator, size, sha256 };
+    }
+    const hash = createHash('sha256');
+    for await (const chunk of createReadStream(finalPath)) hash.update(chunk);
+    const stored = hash.digest('hex');
+    if (stored !== sha256) throw new Error('IMMUTABLE_OBJECT_CONFLICT');
+    await rm(partialPath, { force: true });
+    return { locator, size, sha256: stored };
+  }
+
+  /** Commit a relay partial that already carries every expected byte. */
+  async commitRelay(fileId: string, expectedSize: number): Promise<StoredFile> {
+    const locator = this.locator(fileId); const finalPath = this.resolveLocator(locator); const partialPath = `${finalPath}.relay.part`;
+    const info = await stat(partialPath).catch(() => undefined);
+    if (!info) {
+      const existing = await this.inspect(fileId);
+      if (!existing) throw new Error('RELAY_PARTIAL_MISSING');
+      return existing;
+    }
+    if (info.size !== expectedSize) throw new Error(info.size > expectedSize ? 'RELAY_TOO_LARGE' : 'RELAY_PARTIAL_INCOMPLETE');
+    const hash = createHash('sha256');
+    for await (const chunk of createReadStream(partialPath)) hash.update(chunk);
+    return this.#commitPartial(partialPath, finalPath, locator, expectedSize, hash.digest('hex'));
+  }
+
   locator(fileId: string): string {
     if (!/^file_[a-zA-Z0-9-]+$/.test(fileId)) throw new Error('INVALID_FILE_ID');
     return join(fileId.slice(5, 7), fileId);
@@ -79,16 +119,9 @@ export class FilesystemStorage {
       const handle = await open(temporaryPath, 'r+');
       await handle.sync();
       await handle.close();
-      try {
-        await stat(finalPath);
-        throw new Error('IMMUTABLE_OBJECT_EXISTS');
-      } catch (error) {
-        if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-          await rename(temporaryPath, finalPath);
-        } else throw error;
-      }
+      const stored = await this.#commitPartial(temporaryPath, finalPath, locator, size, hash.digest('hex'));
       completed = true;
-      return { locator, size, sha256: hash.digest('hex') };
+      return stored;
     } catch (error) {
       await rm(temporaryPath, { force: true }).catch(() => undefined);
       throw error;
@@ -167,11 +200,7 @@ export class FilesystemStorage {
     if (writer.idleTimer) clearTimeout(writer.idleTimer);
     await writer.handle.sync(); await writer.handle.close();
     const hash = createHash('sha256'); for await (const chunk of createReadStream(partialPath)) hash.update(chunk);
-    try { await stat(finalPath); throw new Error('IMMUTABLE_OBJECT_EXISTS'); } catch (error) {
-      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') await rename(partialPath, finalPath);
-      else throw error;
-    }
-    return { locator, size: expectedSize, sha256: hash.digest('hex') };
+    return this.#commitPartial(partialPath, finalPath, locator, expectedSize, hash.digest('hex'));
   }
 
   #retireProgress(fileId: string, progress: ProgressState): void {

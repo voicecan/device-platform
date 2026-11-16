@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildServer } from '../src/app.js';
@@ -12,7 +12,7 @@ test('admin device pages search all devices, paginate without duplicates and pre
   const config = await loadConfig({ VOICECAN_DATA_DIR: dataDir, VOICECAN_PUBLIC_BASE_URL: 'http://127.0.0.1:8787', VOICECAN_SIMULATOR: 'true', VOICECAN_LOG_LEVEL: 'silent' });
   migrate(config); const app = await buildServer(config);
   t.after(async () => { await app.close(); await rm(dataDir, { recursive: true, force: true }); });
-  const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { setup_token: (await readFile(join(dataDir, 'setup-token'), 'utf8')).trim(), username: 'admin', password: 'fixture correct horse battery staple' } });
+  const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { username: 'admin', password: 'fixture correct horse battery staple' } });
   const login = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'admin', password: 'fixture correct horse battery staple' } });
   const headers = { cookie: String(login.headers['set-cookie']).split(';')[0]!, 'x-csrf-token': login.json().data.csrf_token };
   const groupId = setup.json().data.group_id;

@@ -54,6 +54,7 @@ type Dependencies = {
   db: Database; config: ServerConfig;
   authorizeWeb(request: FastifyRequest, intentId: string): Promise<{ intent: Row; actorId: string }>;
   intentState(intent: Row): Promise<Row>;
+  requireBindingAddress(url: string): void;
   claim(session: Row, body: Row, deviceWsUrl: string, fence: SqlStatement[]): Promise<Row>;
 };
 export function registerNativeHandoffRoutes(app: FastifyInstance, deps: Dependencies): void {
@@ -137,6 +138,7 @@ export function registerNativeHandoffRoutes(app: FastifyInstance, deps: Dependen
     const { intent } = await deps.authorizeWeb(request, String((request.params as Row).id));
     const state = await deps.intentState(intent);
     if (String(intent.expires_at) <= now() || ['completed', 'canceled', 'expired'].includes(String(state.status))) return fail(409, 'BINDING_NOT_CLAIMABLE');
+    deps.requireBindingAddress(String(intent.resolved_device_ws_url));
     const count = await db.get<{ count: number }>('SELECT COUNT(*) AS count FROM native_handoffs WHERE binding_intent_id=?', [intent.id]);
     if (Number(count?.count) >= 20) return fail(429, 'NATIVE_HANDOFF_LIMIT');
     const id = `handoff_${randomUUID()}`, ticket = `vcd_native_${opaqueToken()}`, timestamp = now();
@@ -216,6 +218,7 @@ export function registerNativeHandoffRoutes(app: FastifyInstance, deps: Dependen
     const session = await db.get<Row>('SELECT * FROM provisioning_sessions WHERE id=?', [handoff.provisioning_session_id]);
     if (!session) return fail(409, 'NATIVE_APPROVAL_REQUIRED');
     if (!['pending', 'reserved', 'ble_authenticated', 'configured', 'online', 'completed'].includes(String(session.status))) return fail(409, 'PROVISIONING_STAGE_CONFLICT');
+    if (session.status !== 'completed') deps.requireBindingAddress(String(intent.resolved_device_ws_url));
     if (session.device_id) {
       const credential = await db.get<Row>(`SELECT d.sn,d.manufacturer,c.id AS credential_id,c.token_ciphertext,c.key_version FROM devices d
         JOIN device_credentials c ON c.device_id=d.id AND c.status='temporary' AND c.revoked_at IS NULL AND c.expires_at>?

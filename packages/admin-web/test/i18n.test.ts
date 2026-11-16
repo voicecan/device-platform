@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { translate } from '../src/i18n.js';
+import { errorCopy, translate } from '../src/i18n.js';
 
 test('localized Admin errors preserve concrete browser details', () => {
   assert.equal(
-    translate('zh-CN', 'Bluetooth notifications could not be enabled on the selected device.\nNotSupportedError: GATT operation not permitted'),
-    '无法启用所选设备的蓝牙通知，请重新进入配对模式后重试。\nNotSupportedError: GATT operation not permitted',
+    translate('zh-CN', 'Bluetooth notifications could not be enabled on the selected device. Reconnect and retry; if this persists, check browser and device firmware compatibility.\nNotSupportedError: GATT operation not permitted'),
+    '无法启用所选设备的蓝牙通知。请重新连接后重试；若持续失败，请检查浏览器和设备固件兼容性。\nNotSupportedError: GATT operation not permitted',
   );
 });
 
@@ -33,7 +33,30 @@ test('Open Platform and device binding copy is localized', () => {
 
 test('GATT discovery disconnect guidance is localized without hiding browser details', () => {
   assert.equal(
-    translate('zh-CN', 'The Bluetooth connection ended while discovering the Voicecan service. Keep the device awake, in binding mode, and close other apps using it before retrying.\nNetworkError: GATT Server is disconnected.'),
-    '发现 Voicecan BLE 服务时连接已断开。请让设备保持唤醒和绑定模式，关闭其他正在连接该设备的应用后重试。\nNetworkError: GATT Server is disconnected.',
+    translate('zh-CN', 'The Bluetooth connection ended while discovering the Voicecan service. Keep the device awake and nearby, close other apps connected to it, then retry.\nNetworkError: GATT Server is disconnected.'),
+    '发现 Voicecan 蓝牙服务时连接已断开。请让设备保持唤醒并靠近电脑，关闭其他正在连接设备的应用，然后重试。\nNetworkError: GATT Server is disconnected.',
   );
+});
+
+test('Admin connection guidance separates a failed BLE link from binding state', () => {
+  const message = translate('zh-CN', 'Bluetooth connection could not be established. Keep the device awake and nearby, check that Bluetooth is on, and retry. If another app is connected to it, disconnect that app first. On some computers, such as Macs, you may need to disconnect a previously paired device and forget it in system Bluetooth settings. Then return to this page and use the connect button to try again in the browser.\nNetworkError: Connection Error: Connection attempt failed.');
+  assert.match(message, /^无法建立蓝牙连接。/);
+  assert.match(message, /Mac.*系统蓝牙设置.*忽略此设备.*浏览器重新发起连接/);
+  assert.doesNotMatch(message, /绑定模式|重新绑定/);
+  assert.match(message, /NetworkError: Connection Error: Connection attempt failed\.$/);
+  assert.match(translate('zh-CN', 'The Bluetooth connection could not be established. This device is already bound. Its server binding remains unchanged. Keep it awake and nearby and check that Bluetooth is on. On some computers, such as Macs, you may need to disconnect a previously paired device and forget it in system Bluetooth settings. Then return to this page and use the connect button to try again in the browser.'), /设备已经绑定，服务器绑定状态未改变/);
+});
+
+test('Admin labels network and server timeouts separately', () => {
+  assert.match(translate('zh-CN', 'The device network did not become available before the timeout'), /网络可用/);
+  assert.match(translate('zh-CN', 'The device did not confirm its server connection before the timeout'), /服务器/);
+  assert.notEqual(translate('zh-CN', 'The previously selected Bluetooth device no longer exposes a GATT server'), 'The previously selected Bluetooth device no longer exposes a GATT server');
+});
+
+test('an API error can be displayed in either language without its raw server prose', () => {
+  const message = errorCopy('INVALID_CREDENTIALS: Username or password is invalid');
+  assert.equal(translate('en', message), 'Incorrect username or password.');
+  assert.equal(translate('zh-CN', message), '用户名或密码不正确。');
+  assert.equal(translate('zh-CN', errorCopy('INVALID_CREDENTIALS: Current password is invalid')), '当前密码不正确。');
+  assert.equal(translate('zh-CN', errorCopy('INTERNAL_ERROR: unlocalized server diagnostic')), '操作失败，请重试。');
 });

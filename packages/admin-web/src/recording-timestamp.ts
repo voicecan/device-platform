@@ -5,7 +5,8 @@ export function sessionTimestamp(sessionId: number): SessionTimestamp | null {
   if (!Number.isFinite(sessionId) || sessionId <= 0) return null;
   const millis = sessionId > 1_000_000_000_000 ? sessionId : sessionId * 1_000;
   const date = new Date(millis);
-  return Number.isNaN(date.getTime()) ? null : { date, iso: date.toISOString() };
+  // Near-epoch IDs are placeholders rather than plausible device capture dates.
+  return !Number.isFinite(date.getTime()) || millis < 946_684_800_000 ? null : { date, iso: date.toISOString() };
 }
 
 export function formatSessionTimestamp(sessionId: number, locale?: string, timeZone?: string): string {

@@ -29,4 +29,6 @@ Linux 使用 systemd user，macOS 使用 LaunchAgent，Windows 使用当前用�
 
 `serve` 只以前台方式运行且永远不迁移。`init` 是 `onboard` 的兼容别名；旧的开发方式使用 `init --foreground`。
 
-首次 Setup 必须在可信 Admin 页面中由用户完成，自动化不得读取或输出 Setup Token 与管理员密码。Docker/Compose、专用 Node 和 npm/native 是互斥的生命周期选择，不得叠加到同一个可写数据目录。
+首次初始化时，在 Admin 页面填写首位管理员的用户名和密码。远程部署时，通过 SSH 隧道等私有连接访问 Admin，完成初始化后再开放端口或启用 Ingress。自动化不得读取或输出管理员密码。
+
+Docker/Compose、专用 Node 和 npm/native 是互斥的生命周期选择，不得叠加到同一个可写数据目录。

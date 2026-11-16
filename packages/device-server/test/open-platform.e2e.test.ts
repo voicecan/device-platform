@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -12,8 +13,7 @@ test('Application REST, temporary recording delivery and OAuth MCP share one aut
   const dataDir = await mkdtemp(join(tmpdir(), 'voicecan-open-platform-'));
   const config = await loadConfig({ VOICECAN_DATA_DIR: dataDir, VOICECAN_PUBLIC_BASE_URL: 'http://127.0.0.1:8787', VOICECAN_CONNECT_WEB_URL: 'https://connector.example.test/', VOICECAN_SIMULATOR: 'true', VOICECAN_ALLOW_PRIVATE_WEBHOOKS: 'true', VOICECAN_ALLOW_HTTP_WEBHOOKS: 'true', VOICECAN_TRUST_PROXY: 'loopback', VOICECAN_DISK_WARNING_RATIO: '0.98', VOICECAN_DISK_STOP_RATIO: '0.999', VOICECAN_LOG_LEVEL: 'silent' });
   migrate(config); const app = await buildServer(config); t.after(async () => { await app.close(); await rm(dataDir, { recursive: true, force: true }); });
-  const setupToken = (await readFile(join(dataDir, 'setup-token'), 'utf8')).trim();
-  const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { setup_token: setupToken, username: 'admin', password: 'correct horse battery staple' } }); assert.equal(setup.statusCode, 201, setup.body); const groupId = setup.json().data.group_id as string;
+  const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { username: 'admin', password: 'correct horse battery staple' } }); assert.equal(setup.statusCode, 201, setup.body); const groupId = setup.json().data.group_id as string;
   const login = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'admin', password: 'correct horse battery staple' } }); assert.equal(login.statusCode, 200, login.body); const cookie = String(login.headers['set-cookie']).split(';')[0]!; const csrf = login.json().data.csrf_token as string; const adminHeaders = { cookie, 'x-csrf-token': csrf };
 
   const permissions = ['devices:read', 'devices:sync', 'commands:read', 'recordings:read', 'recordings:download_link:create', 'recordings:download_link:revoke', 'events:read'];
@@ -38,6 +38,16 @@ test('Application REST, temporary recording delivery and OAuth MCP share one aut
   const firstSync = await app.inject({ method: 'POST', url: `/api/v1/devices/${deviceId}/sync`, headers: { authorization: `Bearer ${applicationToken}`, 'idempotency-key': 'e2e-sync-1' } }); assert.equal(firstSync.statusCode, 202, firstSync.body); assert.equal(firstSync.json().data.type, 'recording.sync'); assert.equal(firstSync.json().data.idempotency_key, 'e2e-sync-1'); assert.equal(firstSync.json().data.status, 'queued'); assert.equal(firstSync.json().data.resource_version, 1); const syncCommandId = firstSync.json().data.id as string;
   const replayedSync = await app.inject({ method: 'POST', url: `/api/v1/devices/${deviceId}/sync`, headers: { authorization: `Bearer ${applicationToken}`, 'idempotency-key': 'e2e-sync-1' } }); assert.equal(replayedSync.statusCode, 202, replayedSync.body); assert.equal(replayedSync.json().data.id, syncCommandId);
   const deviceCommands = await app.inject({ method: 'GET', url: `/api/v1/devices/${deviceId}/commands`, headers: { authorization: `Bearer ${applicationToken}` } }); assert.equal(deviceCommands.statusCode, 200, deviceCommands.body); assert.equal(deviceCommands.json().data.items[0].id, syncCommandId); assert.equal(deviceCommands.json().data.items[0].duration_ms, null); assert.equal(deviceCommands.json().data.items[0].terminal_event_id, null);
+  // A device with a few thousand events used to resolve this through a correlated
+  // payload scan per row (seconds of blocked database work); the terminal event
+  // must still be attributed from the command id inside the payload.
+  const seeded = new DatabaseSync(config.databaseFile);
+  try {
+    const deviceRow = seeded.prepare('SELECT group_id AS owner_group_id,ownership_epoch FROM devices WHERE id=?').get(deviceId) as { owner_group_id: string; ownership_epoch: number };
+    seeded.prepare('INSERT INTO events(id,type,device_id,owner_group_id,ownership_epoch,payload_json,created_at) VALUES(?,?,?,?,?,?,?)').run('event_open_platform_terminal', 'command.succeeded', deviceId, deviceRow.owner_group_id, deviceRow.ownership_epoch, JSON.stringify({ command: { id: syncCommandId } }), new Date(Date.now() + 1_000).toISOString());
+  } finally { seeded.close(); }
+  const completedCommands = await app.inject({ method: 'GET', url: `/api/v1/devices/${deviceId}/commands`, headers: { authorization: `Bearer ${applicationToken}` } });
+  assert.equal(completedCommands.statusCode, 200, completedCommands.body); assert.equal(completedCommands.json().data.items[0].terminal_event_id, 'event_open_platform_terminal');
   const coalescedSync = await app.inject({ method: 'POST', url: `/api/v1/devices/${deviceId}/sync`, headers: { authorization: `Bearer ${applicationToken}`, 'idempotency-key': 'e2e-sync-2' } }); assert.equal(coalescedSync.statusCode, 202, coalescedSync.body); assert.equal(coalescedSync.json().data.id, syncCommandId);
   const coalescedCommand = await app.inject({ method: 'POST', url: `/api/v1/devices/${deviceId}/commands`, headers: { authorization: `Bearer ${applicationToken}`, 'idempotency-key': 'e2e-command-1' }, payload: { kind: 'sync' } }); assert.equal(coalescedCommand.statusCode, 202, coalescedCommand.body); assert.equal(coalescedCommand.json().data.id, syncCommandId);
   const discovered = await app.inject({ method: 'POST', url: '/api/v1/simulator/files', headers: adminHeaders, payload: { device_id: deviceId, session_id: 1_786_000_001, attribute: 0, content_length: content.length } }); assert.equal(discovered.statusCode, 201, discovered.body); const recordingId = discovered.json().data.file_id as string; const uploaded = await app.inject({ method: 'PUT', url: new URL(discovered.json().data.upload_url as string).pathname, headers: { 'content-type': 'application/octet-stream', 'content-length': String(content.length) }, payload: content }); assert.equal(uploaded.statusCode, 200, uploaded.body);
@@ -56,9 +66,31 @@ test('Application REST, temporary recording delivery and OAuth MCP share one aut
   const defaultDynamic = await app.inject({ method: 'POST', url: '/oauth/register', payload: { client_name: 'Default scope', redirect_uris: ['http://127.0.0.1:49153/callback'], token_endpoint_auth_method: 'none' } }); assert.equal(defaultDynamic.statusCode, 201, defaultDynamic.body); assert.equal(defaultDynamic.json().scope, 'devices:read recordings:read events:read'); assert.equal(String(defaultDynamic.json().scope).includes('devices:sync'), false); assert.equal(String(defaultDynamic.json().scope).includes('download_link'), false);
   const dynamicQuery = { client_id: dynamicClientId, redirect_uri: 'http://127.0.0.1:49152/callback', response_type: 'code', code_challenge_method: 'S256', code_challenge: challenge, resource: 'http://127.0.0.1:8787/mcp', scope: 'devices:read recordings:read', state: 'dynamic-e2e' };
   const unauthenticatedConsent = await app.inject({ method: 'GET', url: `/oauth/authorize?${new URLSearchParams(dynamicQuery).toString()}` }); assert.equal(unauthenticatedConsent.statusCode, 302, unauthenticatedConsent.body); const loginRedirect = new URL(String(unauthenticatedConsent.headers.location), 'http://127.0.0.1:8787'); assert.equal(loginRedirect.pathname, '/admin'); const encodedReturn = loginRedirect.searchParams.get('oauth_return'); assert.ok(encodedReturn); assert.equal(Buffer.from(encodedReturn, 'base64url').toString(), `/oauth/authorize?${new URLSearchParams(dynamicQuery).toString()}`);
-  const dynamicConsent = await app.inject({ method: 'GET', url: `/oauth/authorize?${new URLSearchParams(dynamicQuery).toString()}`, headers: { cookie } }); assert.equal(dynamicConsent.statusCode, 200, dynamicConsent.body); assert.match(dynamicConsent.body, /Dynamically registered client/); assert.match(dynamicConsent.body, /E2E integration/); assert.match(dynamicConsent.body, /\/oauth\/consent\.css\?v=20260813-2/); assert.match(dynamicConsent.body, /\/oauth\/consent\.js\?v=20260813-2/); assert.match(dynamicConsent.body, /Read device metadata/);
+  const dynamicConsent = await app.inject({ method: 'GET', url: `/oauth/authorize?${new URLSearchParams(dynamicQuery).toString()}`, headers: { cookie } }); assert.equal(dynamicConsent.statusCode, 200, dynamicConsent.body); assert.match(dynamicConsent.body, /Dynamically registered client/); assert.match(dynamicConsent.body, /E2E integration/); assert.match(dynamicConsent.body, /\/oauth\/consent\.css\?v=20261111-1/); assert.match(dynamicConsent.body, /\/oauth\/consent\.js\?v=20261111-1/); assert.match(dynamicConsent.body, /Read device metadata/);
+  const chineseConsent = await app.inject({
+    method: 'GET', url: `/oauth/authorize?${new URLSearchParams(dynamicQuery)}`,
+    headers: { cookie: `${cookie}; voicecan_locale=zh-CN`, 'accept-language': 'en-US' },
+  });
+  assert.equal(chineseConsent.statusCode, 200);
+  assert.equal(chineseConsent.headers['content-language'], 'zh-CN');
+  assert.match(chineseConsent.body, /<html lang="zh-CN">/);
+  assert.match(chineseConsent.body, /请求的权限/);
+  assert.match(chineseConsent.body, /读取设备元数据/);
+  assert.match(chineseConsent.body, /<code>devices:read<\/code>/);
+  assert.doesNotMatch(chineseConsent.body, /Dynamically registered client|Read device metadata/);
+
+  const invalidConsent = await app.inject({
+    method: 'GET', url: '/oauth/authorize?client_id=missing',
+    headers: { cookie, accept: 'text/html', 'accept-language': 'en;q=0.2, zh-CN;q=0.9' },
+  });
+  assert.equal(invalidConsent.statusCode, 400);
+  assert.match(String(invalidConsent.headers['content-type']), /text\/html/);
+  assert.match(invalidConsent.body, /授权未能完成/);
+  const invalidConsentApi = await app.inject({ method: 'GET', url: '/oauth/authorize?client_id=missing', headers: { cookie } });
+  assert.equal(invalidConsentApi.statusCode, 400);
+  assert.equal(invalidConsentApi.json().code, 'INVALID_CLIENT');
   const consentCss = await app.inject({ method: 'GET', url: '/oauth/consent.css' }); assert.equal(consentCss.statusCode, 200, consentCss.body); assert.match(String(consentCss.headers['content-type']), /text\/css/); assert.match(consentCss.body, /\.consent-card/);
-  const consentScript = await app.inject({ method: 'GET', url: '/oauth/consent.js' }); assert.equal(consentScript.statusCode, 200, consentScript.body); assert.match(consentScript.body, /payload\.data\?\.redirect_uri/); assert.match(consentScript.body, /Authorization response did not include a redirect URI/);
+  const consentScript = await app.inject({ method: 'GET', url: '/oauth/consent.js' }); assert.equal(consentScript.statusCode, 200, consentScript.body); assert.match(consentScript.body, /payload\.data\?\.redirect_uri/); assert.match(consentScript.body, /root\.dataset\.invalidRedirect/);
   const dynamicAuthorization = await app.inject({ method: 'POST', url: '/oauth/authorize', headers: adminHeaders, payload: { request: Buffer.from(JSON.stringify(dynamicQuery)).toString('base64url'), approved: true, application_id: applicationId } }); assert.equal(dynamicAuthorization.statusCode, 200, dynamicAuthorization.body); const dynamicCode = new URL(dynamicAuthorization.json().data.redirect_uri as string).searchParams.get('code'); assert.ok(dynamicCode);
   const dynamicTokenBody = new URLSearchParams({ grant_type: 'authorization_code', client_id: dynamicClientId, code: dynamicCode, redirect_uri: 'http://127.0.0.1:49152/callback', code_verifier: verifier, resource: 'http://127.0.0.1:8787/mcp' }).toString(); const dynamicToken = await app.inject({ method: 'POST', url: '/oauth/token', headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: dynamicTokenBody }); assert.equal(dynamicToken.statusCode, 200, dynamicToken.body); assert.match(dynamicToken.json().access_token, /^vcd_oauth_/);
   const applicationClients = await app.inject({ method: 'GET', url: `/api/v1/open-platform/applications/${applicationId}/oauth-clients`, headers: adminHeaders }); assert.equal(applicationClients.statusCode, 200, applicationClients.body); assert.equal(applicationClients.json().data.find((item: { id: string }) => item.id === dynamicClientId).registration_type, 'dynamic');

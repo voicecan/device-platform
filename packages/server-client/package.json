@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./recording-media": {
+      "types": "./dist/recording-media.d.ts",
+      "import": "./dist/recording-media.js"
     }
   },
   "files": ["dist/**/*.js", "dist/**/*.d.ts", "dist/**/*.map"],

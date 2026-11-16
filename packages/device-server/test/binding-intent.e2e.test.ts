@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -22,8 +22,7 @@ test('binding intent survives browser refresh and remains server-authoritative w
   const app = await buildServer(config);
   t.after(async () => { await app.close(); await rm(dataDir, { recursive: true, force: true }); });
 
-  const setupToken = (await readFile(join(dataDir, 'setup-token'), 'utf8')).trim();
-  const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { setup_token: setupToken, username: 'admin', password: 'correct horse battery staple' } });
+  const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { username: 'admin', password: 'correct horse battery staple' } });
   assert.equal(setup.statusCode, 201, setup.body);
   const groupId = setup.json().data.group_id as string;
   const login = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'admin', password: 'correct horse battery staple' } });
@@ -34,6 +33,14 @@ test('binding intent survives browser refresh and remains server-authoritative w
   assert.equal(localGroups.json().data[0].id, groupId);
   const rejectedLocalKey = await app.inject({ method: 'GET', url: '/api/v1/user-groups', headers: { authorization: 'Bearer vcd_local_invalid' } });
   assert.equal(rejectedLocalKey.statusCode, 401, rejectedLocalKey.body);
+
+  const badAddress = 'ws://127.0.0.1:8787/device/v1/ws';
+  const check = await app.inject({ method: 'POST', url: '/api/v1/settings/device-access', headers: adminHeaders, payload: { device_ws_url: badAddress } });
+  assert.equal(check.json().data.device_ws_issue, 'DEVICE_WS_LOOPBACK');
+  assert.equal(check.json().data.preferred_device_ws_url, 'ws://192.168.50.20:8787/device/v1/ws');
+  const badBinding = await app.inject({ method: 'POST', url: '/api/v1/binding-intents', headers: adminHeaders, payload: { group_id: groupId, allowed_origin: 'http://127.0.0.1:8787', device_ws_url: badAddress } });
+  assert.equal(badBinding.statusCode, 400);
+  assert.equal(badBinding.json().code, 'DEVICE_WS_LOOPBACK');
 
   const created = await app.inject({ method: 'POST', url: '/api/v1/binding-intents', headers: adminHeaders, payload: { group_id: groupId, allowed_origin: 'http://127.0.0.1:8787', expected_sn: 'INTENT-0001', display_name: 'AI prepared recorder', network_mode: 'existing', locale: 'en', idempotency_key: 'binding-test-1' } });
   assert.equal(created.statusCode, 201, created.body);
@@ -79,8 +86,9 @@ test('binding intent survives browser refresh and remains server-authoritative w
     return payload.data as T;
   }, intentId, 'grant');
   assert.deepEqual(resumedPaths, [`/binding-intents/${intentId}/grant`, `/binding-intents/${intentId}/reopen`, `/binding-intents/${intentId}/grant`]);
-  const claim = await app.inject({ method: 'POST', url: '/api/v1/provisioning-sessions/claim', headers: { origin: 'http://127.0.0.1:8787' }, payload: { provisioning_token: resumedGrant.provisioning_token, manufacturer: 'Voicecan', serial_number: 'INTENT-0001', bluetooth_name: 'CAPSO-INTENT' } });
+  const claim = await app.inject({ method: 'POST', url: '/api/v1/provisioning-sessions/claim', headers: { origin: 'http://127.0.0.1:8787' }, payload: { provisioning_token: resumedGrant.provisioning_token, manufacturer: 'Voicecan', serial_number: 'INTENT-0001', bluetooth_name: 'CAPSO-INTENT', device_ws_url: badAddress } });
   assert.equal(claim.statusCode, 201, claim.body);
+  assert.equal(claim.json().data.wss_url, 'ws://192.168.50.20:8787/device/v1/ws');
   assert.equal(claim.json().data.display_name, 'AI prepared recorder');
   const recovery = await app.inject({ method: 'GET', url: '/api/v1/admin/backups/status', headers: adminHeaders });
   assert.equal(recovery.statusCode, 200);
@@ -131,4 +139,28 @@ test('binding intent survives browser refresh and remains server-authoritative w
   const outsiderHeaders = { cookie: String(outsiderLogin.headers['set-cookie']).split(';')[0]!, 'x-csrf-token': outsiderLogin.json().data.csrf_token as string, origin: 'http://127.0.0.1:8787' };
   for (const target of [intentId, 'missing']) assert.equal((await app.inject({ method: 'POST', url: `/api/v1/binding-intents/${target}/reopen`, headers: outsiderHeaders, payload: {} })).statusCode, 404);
 
+  const archivePath = `/api/v1/binding-intents/${intentId}/history`;
+  const archive = (archived: boolean, headers = adminHeaders) => app.inject({ method: 'PATCH', url: archivePath, headers, payload: { archived } });
+  const list = async (filter: string, headers = adminHeaders) => {
+    const response = await app.inject({ method: 'GET', url: `/api/v1/binding-intents?filter=${filter}`, headers });
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json().data.items as { id: string; status: string }[];
+  };
+  assert.equal((await archive(true, { ...adminHeaders, 'x-csrf-token': '' })).statusCode, 403);
+  assert.equal((await archive(true, outsiderHeaders)).statusCode, 404);
+  assert.equal((await archive(true)).statusCode, 200);
+  assert.equal((await archive(true)).statusCode, 200);
+  assert.equal((await list('unfinished')).some((task) => task.id === intentId), false);
+  assert.equal((await list('all')).some((task) => task.id === intentId), false);
+  assert.equal((await list('archived')).find((task) => task.id === intentId)?.status, 'configured');
+
+  const peer = await app.inject({ method: 'POST', url: '/api/v1/users', headers: adminHeaders, payload: { username: 'history-peer', password: 'history peer password', role: 'system_admin' } });
+  assert.equal(peer.statusCode, 201);
+  const peerLogin = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'history-peer', password: 'history peer password' } });
+  const peerHeaders = { ...adminHeaders, cookie: String(peerLogin.headers['set-cookie']).split(';')[0]! };
+  assert.equal((await list('all', peerHeaders)).some((task) => task.id === intentId), true);
+  assert.equal((await list('archived', peerHeaders)).some((task) => task.id === intentId), false);
+  assert.equal((await archive(false)).statusCode, 200);
+  assert.equal((await list('archived')).some((task) => task.id === intentId), false);
+  assert.equal((await list('unfinished')).find((task) => task.id === intentId)?.status, 'configured');
 });

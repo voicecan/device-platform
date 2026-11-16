@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -44,7 +44,7 @@ test('recording HTTP controls keep authorization, idempotency and command pollin
   migrate(config);
   const app = await buildServer(config);
   t.after(async () => { await app.close(); await rm(directory, { recursive: true, force: true }); });
-  const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { setup_token: (await readFile(join(directory, 'setup-token'), 'utf8')).trim(), username: 'admin', password: 'recording test correct horse password' } });
+  const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { username: 'admin', password: 'recording test correct horse password' } });
   assert.equal(setup.statusCode, 201, setup.body);
   const groupId = setup.json().data.group_id;
   const login = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'admin', password: 'recording test correct horse password' } });

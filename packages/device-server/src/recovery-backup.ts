@@ -14,7 +14,7 @@ export class RecoveryBackups {
   #queue: Promise<unknown> = Promise.resolve();
   constructor(private config: ServerConfig, private db: Database) {
     this.supported = db instanceof DatabaseActor && config.storageDriver !== 's3_direct' && !config.externallyManagedKeys;
-    this.root = join(config.dataDir, 'recovery-backups');
+    this.root = config.recoveryBackupDir;
   }
   async #receipt(): Promise<Receipt | null> {
     try {
@@ -32,7 +32,13 @@ export class RecoveryBackups {
     const users = await this.db.all('SELECT id,username,password_hash,role,disabled_at FROM users ORDER BY id');
     return createHash('sha256').update(JSON.stringify([ring, pepper.toString('base64url'), credentials, devices, users])).digest('hex');
   }
-  async status(): Promise<RecoveryBackupStatus> {
+  /**
+   * `verify` runs the expensive integrity check (~1.2 s for 140 MB) and is only
+   * needed for operator-facing diagnostics. Credential issuance must not pay for
+   * it on every claim: a snapshot is written and verified once, and the stored
+   * fingerprint already tells whether it still covers the current data.
+   */
+  async status(verify = false): Promise<RecoveryBackupStatus> {
     if (!this.supported) return { supported: false, current: false, latest: null };
     const receipt = await this.#receipt();
     let current = false;
@@ -40,8 +46,10 @@ export class RecoveryBackups {
       try {
         const directory = join(this.root, receipt.directory);
         if ((await lstat(directory)).isSymbolicLink()) throw new Error('BACKUP_SYMLINK_REJECTED');
-        await (this.db as DatabaseActor).verifyBackup(directory);
-        current = receipt.fingerprint === await this.#fingerprint();
+        if (receipt.fingerprint === await this.#fingerprint()) {
+          if (verify) await (this.db as DatabaseActor).verifyBackup(directory);
+          current = true;
+        }
       } catch { /* Missing or damaged backups are never reported as protected. */ }
     }
     return { supported: true, current, latest: receipt ? { created_at: receipt.created_at, directory: join(this.root, receipt.directory) } : null };

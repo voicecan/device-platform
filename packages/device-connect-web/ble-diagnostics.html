@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Voicecan BLE A/B 诊断</title>
+    <title>Voicecan Bluetooth A/B diagnostics</title>
     <style>
       :root { color-scheme: light dark; font-family: ui-sans-serif, system-ui, sans-serif; }
       body { margin: 0; background: #0c111b; color: #e9eef7; }
@@ -23,16 +23,20 @@
   </head>
   <body>
     <main>
-      <h1>Voicecan BLE A/B 诊断</h1>
-      <p>只测试 <code>连接 → 发现 1A10 服务 → 发现 2DD1/2DD0 特征 → 开启通知</code>，不发送协议帧、密钥或网络配置。</p>
+      <select id="diagnostic-language" aria-label="Language">
+        <option lang="en" value="en">English</option>
+        <option lang="zh-CN" value="zh-CN">中文</option>
+      </select>
+      <h1 data-copy="title">Voicecan Bluetooth A/B diagnostics</h1>
+      <p data-copy="description">Test the connection, service discovery, characteristic discovery, and notifications. This page sends no device commands, credentials, or network settings.</p>
       <div class="actions">
-        <button id="legacy" class="primary" type="button">A：周三原始流程（零等待、单次）</button>
-        <button id="current" type="button">B：当前流程（等待、最多两次）</button>
-        <button id="disconnect" type="button">断开</button>
-        <button id="clear" type="button">清空日志</button>
+        <button id="legacy" class="primary" type="button" data-copy="legacy">A · Original flow (no delay, one attempt)</button>
+        <button id="current" type="button" data-copy="current">B · Current flow (with delays, up to two attempts)</button>
+        <button id="disconnect" type="button" data-copy="disconnect">Disconnect</button>
+        <button id="clear" type="button" data-copy="clear">Clear log</button>
       </div>
-      <div id="summary" role="status">等待测试</div>
-      <pre id="log" aria-label="诊断日志"></pre>
+      <div id="summary" role="status">Waiting to run a test</div>
+      <pre id="log" aria-label="Diagnostic log (JSON)"></pre>
     </main>
     <script type="module" src="/src/ble-diagnostics.ts"></script>
   </body>

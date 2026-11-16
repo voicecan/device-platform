@@ -7,13 +7,12 @@ import { loadConfig } from '../src/config.js';
 
 const secret = Buffer.alloc(32, 7).toString('base64url');
 
-test('PostgreSQL production config uses externally managed setup and encryption secrets', async () => {
+test('PostgreSQL production config uses externally managed encryption secrets', async () => {
   const dataDir = await mkdtemp(join(tmpdir(), 'voicecan-pg-config-'));
   try {
     const config = await loadConfig({
       VOICECAN_DATA_DIR: dataDir,
       VOICECAN_DATABASE_URL: 'postgresql://voicecan:secret@postgres.example.test:5432/voicecan',
-      VOICECAN_SETUP_TOKEN: 'setup-token-that-is-longer-than-thirty-two-characters',
       VOICECAN_MASTER_KEYRING_JSON: JSON.stringify({ current_version: 2, keys: { '1': secret, '2': secret } }),
       VOICECAN_GROUP_TOKEN_PEPPER: secret,
       VOICECAN_STORAGE_DRIVER: 's3_direct',
@@ -44,7 +43,6 @@ test('PostgreSQL and external secret configuration fails closed', async () => {
   const dataDir = await mkdtemp(join(tmpdir(), 'voicecan-pg-config-invalid-'));
   try {
     await assert.rejects(loadConfig({ VOICECAN_DATA_DIR: dataDir, VOICECAN_DATABASE_URL: 'mysql://example.test/db' }), /postgres/);
-    await assert.rejects(loadConfig({ VOICECAN_DATA_DIR: dataDir, VOICECAN_SETUP_TOKEN: 'short' }), /32 characters/);
     await assert.rejects(loadConfig({ VOICECAN_DATA_DIR: dataDir, VOICECAN_MASTER_KEYRING_JSON: '{}' }), /current_version/);
     await assert.rejects(loadConfig({ VOICECAN_DATA_DIR: dataDir, VOICECAN_CONNECT_WEB_URL: 'http://nas.example.test/connect' }), /HTTPS, loopback HTTP/);
     await assert.rejects(loadConfig({ VOICECAN_DATA_DIR: dataDir, VOICECAN_CONNECT_WEB_URL: 'https://user:secret@connect.example.test/' }), /must not contain credentials/);

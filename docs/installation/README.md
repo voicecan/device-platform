@@ -31,7 +31,7 @@ Linux uses a systemd user unit, macOS uses a LaunchAgent, and Windows uses a cur
 
 ## First setup
 
-`onboard` opens the local Admin page. Complete setup there. Automation must not read or print the setup token or administrator password. On headless systems, use `voicecan-device setup open` from a machine with controlled access to the Admin route.
+`onboard` opens Admin. Enter the first administrator's username and password before allowing other people to reach the service. On a remote host, use a private connection such as an SSH tunnel and leave public port forwarding or ingress disabled until setup is complete. Automation must not read or print the administrator password.
 
 ## Other deployment methods
 

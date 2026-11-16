@@ -1,30 +1,33 @@
 import { BindingHistory } from './binding-history.js';
-import { useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { supportsLocalWebBluetooth } from '@voicecan/device-connect-web';
 import { api, errorMessage } from './api.js';
 import { EmbeddedDeviceProvisioner, RemoteDeviceProvisioner } from './device-integration.js';
 import type { StartRemoteProvisioning } from './device-integration.js';
-import type { Locale } from './i18n.js';
-import { Button, ReadOnlyActions, collectionOf, DataTable, Field, FlowHeader, Icon, ResourcePicker, Stepper } from './ui.js';
+import { errorCopy, LocaleContext, type Locale } from './i18n.js';
+import { Button, ReadOnlyActions, collectionOf, DataTable, Field, FlowHeader, formatLocalDateTime, Icon, ResourcePicker, Stepper } from './ui.js';
 import type { DeviceWsCandidate, Translate } from './ui.js';
 import { NativeHandoffPanel } from './native-handoff-panel.js';
-import { BindingPreparation } from './binding-preparation.js';
+import { BindingPreparation, BindingServerIssue } from './binding-preparation.js';
 import { bindingBrowserRequest } from './binding-browser-session.js';
 import { bindingIntentPollMs, nextBindingPollDelay, webBindingStep } from './binding-preparation-state.js';
-import { OpenPlatformWorkspace } from './open-platform-workspace.js';
+import { newBindingPathUrl } from './navigation.js';
+import { AdvancedApplicationWorkspace, OnlineApiPage, OpenPlatformWorkspace } from './open-platform-workspace.js';
 
-export type View = 'overview' | 'devices' | 'files' | 'provision' | 'release' | 'groups' | 'users' | 'open-platform' | 'open-platform-overview' | 'permission-catalog' | 'oauth-clients' | 'call-logs' | 'download-grants' | 'security-alerts' | 'events' | 'inspector' | 'storage' | 'audit';
+export type View = 'overview' | 'devices' | 'files' | 'provision' | 'groups' | 'users' | 'open-platform' | 'online-api' | 'connection-management' | 'open-platform-overview' | 'permission-catalog' | 'oauth-clients' | 'call-logs' | 'download-grants' | 'security-alerts' | 'events' | 'inspector' | 'storage' | 'audit' | 'profile';
 
 export const labels: Record<View, string> = {
-  overview: 'Overview', devices: 'Devices', files: 'Recording files', provision: 'Bind device', release: 'Transfer device', groups: 'Groups', users: 'Users', 'open-platform': 'Connect AI tools', 'open-platform-overview': 'Open platform overview', 'permission-catalog': 'Permission catalog', 'oauth-clients': 'OAuth / MCP clients', 'call-logs': 'API and MCP call logs', 'download-grants': 'Temporary download grants', 'security-alerts': 'Security alerts', events: 'Events', inspector: 'Delivery inspector', storage: 'Storage', audit: 'Audit log',
+  profile: 'Personal information',
+  'online-api': 'Online API',
+  overview: 'Overview', devices: 'Devices', files: 'Recording files', provision: 'Bind device', groups: 'Groups', users: 'Users', 'open-platform': 'AI connections', 'connection-management': 'Custom links', 'open-platform-overview': 'Open platform overview', 'permission-catalog': 'Permission catalog', 'oauth-clients': 'OAuth / MCP clients', 'call-logs': 'API and MCP call logs', 'download-grants': 'Temporary download grants', 'security-alerts': 'Security alerts', events: 'Events', inspector: 'Delivery inspector', storage: 'Storage', audit: 'Audit log',
 };
 
 export const navGroups: readonly { label: string; items: readonly View[] }[] = [
-  { label: 'Workspace', items: ['overview', 'devices', 'files', 'open-platform'] },
+  { label: 'Workspace', items: ['overview', 'devices', 'open-platform'] },
   { label: 'Organization', items: ['groups', 'users'] },
   { label: 'Open platform', items: ['open-platform-overview', 'permission-catalog', 'oauth-clients', 'call-logs', 'download-grants', 'security-alerts'] },
-  { label: 'Operations', items: ['release', 'events', 'inspector', 'storage', 'audit'] },
+  { label: 'Operations', items: ['events', 'inspector', 'storage', 'audit'] },
 ];
 
 function deviceConnectUrl(): string {
@@ -48,11 +51,12 @@ function Actions({ children }: { children: ReactNode }) { return <div className=
 function WorkspaceContent({ view, t, run, locale, onNavigateDevice, canExportBackup, headerActions, isSystemAdmin, isGroupAdmin, readOnly = false }: { view: View; t: Translate; run: Runner; locale: Locale; onNavigateDevice: (deviceId: string) => void; canExportBackup: boolean; headerActions: HTMLElement | null; isSystemAdmin: boolean; isGroupAdmin: boolean; readOnly?: boolean }) {
   if (readOnly && (view === 'groups' || view === 'users')) return <ReadOnlyDirectory view={view} t={t}/>;
   if (readOnly && view === 'provision') return <BindingPreview t={t}/>;
-  if (view === 'open-platform') return <OpenPlatformWorkspace t={t} run={run} readOnly={readOnly}/>;
+  if (view === 'open-platform') return <OpenPlatformWorkspace t={t} canConfigure={Boolean(isSystemAdmin || isGroupAdmin) && !readOnly}/>;
+  if (view === 'online-api') return <OnlineApiPage t={t} canConfigure={Boolean(isSystemAdmin || isGroupAdmin) && !readOnly}/>;
+  if (view === 'connection-management') return <AdvancedApplicationWorkspace t={t} run={run} initialTab="Overview" initialGroupId="" readOnly={readOnly}/>;
   if (view === 'groups') return isSystemAdmin || isGroupAdmin ? <GroupsWorkspace t={t} run={run} isSystemAdmin={isSystemAdmin}/> : <div className="inline-alert inline-alert-error">{t('Group Administrator access is required.')}</div>;
   if (view === 'users') return isSystemAdmin ? <UsersWorkspace t={t} run={run} /> : <div className="inline-alert inline-alert-error">{t('System Administrator access is required.')}</div>;
   if (view === 'provision') return <ProvisionWorkspace headerActions={headerActions} t={t} run={run} locale={locale} onNavigateDevice={onNavigateDevice} canExportBackup={canExportBackup} />;
-  if (view === 'release') return <ReleaseWorkspace t={t} run={run} />;
   if (view === 'inspector') return <InspectorWorkspace t={t} run={run} />;
   if (view === 'storage') return <StorageWorkspace t={t} run={run} />;
   if (view === 'security-alerts') return <SecurityAlertsWorkspace t={t} run={run} />;
@@ -60,7 +64,7 @@ function WorkspaceContent({ view, t, run, locale, onNavigateDevice, canExportBac
 }
 
 export function AdminWorkspace(props: Parameters<typeof WorkspaceContent>[0]) {
-  return <ReadOnlyActions.Provider value={props.readOnly ? props.t('Read-only access: changes and credential creation are disabled.') : null}><WorkspaceContent {...props}/></ReadOnlyActions.Provider>;
+  return <ReadOnlyActions.Provider value={props.readOnly ? props.t('Read-only access: only read-only API credentials and OAuth connections can be created.') : null}><WorkspaceContent {...props}/></ReadOnlyActions.Provider>;
 }
 
 function ReadOnlyDirectory({ view, t }: { view: 'groups' | 'users'; t: Translate }) {
@@ -80,7 +84,7 @@ function ReadOnlyDirectory({ view, t }: { view: 'groups' | 'users'; t: Translate
     }).catch((cause) => { if (active) setError(errorMessage(cause)); });
     return () => { active = false; };
   }, [view]);
-  return <div className="operation-layout">{error ? <p role="alert" className="inline-alert inline-alert-error">{error}</p> : null}<section className="content-card"><h2>{t(labels[view])}</h2><p>{t('Only active members of your own group are visible. Access changes require an administrator.')}</p><DataTable data={data} t={t}/></section>{view === 'groups' ? <section className="content-card"><h2>{t('Manage members')}</h2><DataTable data={members} t={t}/><Button disabled>{t('Save member role')}</Button></section> : null}</div>;
+  return <div className="operation-layout">{error ? <p role="alert" className="inline-alert inline-alert-error">{t(errorCopy(error))}</p> : null}<section className="content-card"><p>{t('Only active members of your own group are visible. Access changes require an administrator.')}</p><DataTable data={data} t={t}/></section>{view === 'groups' ? <section className="content-card"><h2>{t('Manage members')}</h2><DataTable data={members} t={t}/><Button disabled>{t('Save member role')}</Button></section> : null}</div>;
 }
 
 function BindingPreview({ t }: { t: Translate }) {
@@ -97,27 +101,27 @@ function BindingPreview({ t }: { t: Translate }) {
 
 type SecurityAlert = Record<string, unknown> & { id: string; application_id?: string | null; severity?: string; code?: string; status?: string; details_json?: string; created_at?: string; resolved_at?: string | null };
 type SecurityAlertSummary = { security_alerts?: { open?: number; critical?: number } };
-function alertDetails(value: unknown): string {
+function alertDetails(value: unknown, t: Translate): string {
   if (typeof value !== 'string' || !value) return '—';
   try {
     const parsed = JSON.parse(value) as Record<string, unknown>;
-    return Object.entries(parsed).map(([key, item]) => `${key}=${String(item)}`).join(' · ');
-  } catch { return value; }
-}
-function alertTime(value: unknown): string {
-  if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) return '—';
-  return new Date(value).toLocaleString(globalThis.document?.documentElement.lang || 'zh-CN', { hour12: false });
+    return Object.entries(parsed).map(([key, item]) => {
+      const valueText = typeof item === 'boolean' ? t(item ? 'Yes' : 'No') : t(String(item));
+      return `${t(key.replaceAll('_', ' '))} · ${valueText}`;
+    }).join(' · ');
+  } catch { return ''; }
 }
 function alertSeverityClass(severity: unknown): string {
   return severity === 'critical' ? 'status-failed' : severity === 'warning' ? 'status-warning' : 'status-pending';
 }
 function SecurityAlertsWorkspace({ t, run }: { t: Translate; run: Runner }) {
+  const locale = useContext(LocaleContext);
   const [alerts, setAlerts] = useState<SecurityAlert[]>([]);
   const [summary, setSummary] = useState<SecurityAlertSummary>();
-  const [reason, setReason] = useState(() => t('Reviewed open platform security alert.'));
+  const [reason, setReason] = useState<string>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState<{ message: string; count?: number }>();
   const load = async (): Promise<void> => {
     setLoading(true);
     try {
@@ -133,37 +137,37 @@ function SecurityAlertsWorkspace({ t, run }: { t: Translate; run: Runner }) {
   };
   useEffect(() => { void load(); }, []);
   const open = summary?.security_alerts?.open;
-  const resolutionReason = (): string => reason.trim() || t('Reviewed open platform security alert.');
+  const resolutionReason = (): string => reason?.trim() || t('Reviewed open platform security alert.');
   const resolveOne = async (alert: SecurityAlert): Promise<void> => {
-    setNotice('');
+    setNotice(undefined);
     const result = await run(() => api(`/open-platform/security-alerts/${encodeURIComponent(String(alert.id))}/resolve`, { method: 'POST', body: JSON.stringify({ reason: resolutionReason() }) }));
-    if (result !== undefined) { setNotice(t('Security alert resolved.')); await load(); }
+    if (result !== undefined) { setNotice({ message: 'Security alert resolved.' }); await load(); }
   };
   const resolveAll = async (): Promise<void> => {
     if (!globalThis.confirm(t('Resolve all open security alerts? This cannot be undone.'))) return;
-    setNotice('');
+    setNotice(undefined);
     const result = await run(() => api<{ resolved: number }>('/open-platform/security-alerts/resolve-all', { method: 'POST', body: JSON.stringify({ reason: resolutionReason() }) }));
-    if (result !== undefined) { setNotice(t('{count} security alerts resolved.', { count: result.resolved })); await load(); }
+    if (result !== undefined) { setNotice({ message: '{count} security alerts resolved.', count: result.resolved }); await load(); }
   };
   return <div className="security-alerts-workspace">
     <section className="operation-card">
       <div className="settings-intro"><span className="settings-mark"><Icon name="shield" size={20}/></span><div><h2>{t('Bulk resolution')}</h2><p>{t('Resolve open alerts with an auditable reason. The alert history is retained.')}</p></div></div>
       <form className="form-grid" onSubmit={(event) => event.preventDefault()}>
-        <Field id="security-alert-reason" label={t('Resolution reason')} value={reason} onChange={setReason} wide required/>
+        <Field id="security-alert-reason" label={t('Resolution reason')} value={reason ?? t('Reviewed open platform security alert.')} onChange={setReason} wide required/>
         <div className="form-actions"><Button icon="check" disabled={!open} onClick={() => void resolveAll()}>{t('Resolve all open alerts')}</Button></div>
       </form>
-      {notice ? <p role="status" className="inline-alert inline-alert-success">{notice}</p> : null}
+      {notice ? <p role="status" className="inline-alert inline-alert-success">{t(notice.message, { count: notice.count ?? 0 })}</p> : null}
     </section>
     <section className="content-card">
-      <header className="fleet-heading"><div><h2>{t('Security alerts')}</h2><p>{t('{count} open alerts', { count: open ?? 0 })}</p></div><Button readOnlySafe kind="ghost" icon="refresh" disabled={loading} onClick={() => void load()}>{t('Refresh')}</Button></header>
-      {error ? <div className="inline-alert inline-alert-error" role="alert"><p>{error}</p><Button readOnlySafe kind="secondary" onClick={() => void load()}>{t('Try again')}</Button></div> : null}
+      <header className="fleet-heading"><div><p>{t('{count} open alerts', { count: open ?? 0 })}</p></div><Button readOnlySafe kind="ghost" icon="refresh" disabled={loading} onClick={() => void load()}>{t('Refresh')}</Button></header>
+      {error ? <div className="inline-alert inline-alert-error" role="alert"><p>{t(errorCopy(error))}</p><Button readOnlySafe kind="secondary" onClick={() => void load()}>{t('Try again')}</Button></div> : null}
       {loading && !alerts.length ? <div className="loading-panel" role="status"><span className="spinner"/><span>{t('Loading security alerts…')}</span></div> : alerts.length ? <div className="fleet-table-wrap"><table className="data-table security-alert-table"><thead><tr>{['Severity','Code','Application','Created','Status','Actions'].map((label) => <th key={label}>{t(label)}</th>)}</tr></thead><tbody>{alerts.map((alert) => <tr key={String(alert.id)}>
         <td data-label={t('Severity')}><span className={`status-pill ${alertSeverityClass(alert.severity)}`}>{t(String(alert.severity ?? 'warning'))}</span></td>
-        <td data-label={t('Code')}><strong>{String(alert.code ?? '—')}</strong><small className="security-alert-details">{alertDetails(alert.details_json)}</small></td>
+        <td data-label={t('Code')}><strong>{String(alert.code ?? '—')}</strong><small className="security-alert-details">{alertDetails(alert.details_json, t)}</small></td>
         <td data-label={t('Application')}>{String(alert.application_id ?? '—')}</td>
-        <td data-label={t('Created')}>{alertTime(alert.created_at)}</td>
+        <td data-label={t('Created')}>{formatLocalDateTime(alert.created_at, locale)}</td>
         <td data-label={t('Status')}><span className={`status-pill ${alert.status === 'open' ? 'status-failed' : 'status-ready'}`}>{t(String(alert.status ?? '—'))}</span></td>
-        <td data-label={t('Actions')}>{alert.status === 'open' ? <Button kind="secondary" onClick={() => void resolveOne(alert)}>{t('Resolve')}</Button> : <span>{alert.resolved_at ? alertTime(alert.resolved_at) : '—'}</span>}</td>
+        <td data-label={t('Actions')}>{alert.status === 'open' ? <Button kind="secondary" onClick={() => void resolveOne(alert)}>{t('Resolve')}</Button> : <span>{formatLocalDateTime(alert.resolved_at, locale)}</span>}</td>
       </tr>)}</tbody></table></div> : <div className="empty-state"><h3>{t('No security alerts')}</h3><p>{t('Open platform activity has not raised any alerts.')}</p></div>}
     </section>
   </div>;
@@ -210,13 +214,14 @@ function UsersWorkspace({ t, run }: { t: Translate; run: Runner }) {
     {action === 'Create user' ? <><Field id="user-name" label={t('Username')} value={username} onChange={setUsername} required/><Field id="user-display" label={t('Display name')} value={displayName} onChange={setDisplayName}/><Field id="user-password" label={t('Initial password')} hint={t('Use at least 12 characters.')} value={password} onChange={setPassword} type="password" minLength={12} maxLength={256} required/><Field id="user-role" label={t('Role')} value={role} onChange={setRole} options={roleOptions}/><Actions><Button id="create-user" disabled={!username.trim() || password.length < 12} onClick={() => void mutate(async () => { const response = await api('/users', { method: 'POST', body: JSON.stringify({ username: username.trim(), display_name: displayName.trim(), password, role }) }); setPassword(''); return response; })}>{t('Create user')}</Button></Actions></> : null}
     {action === 'Update access' ? <><ResourcePicker id="user-id" label={t('User')} endpoint="/users" value={userId} onChange={setUserId} t={t} required/><Field id="user-display" label={t('Display name')} value={displayName} onChange={setDisplayName}/><Field id="user-role" label={t('Role')} value={role} onChange={setRole} options={roleOptions}/><Field id="user-disabled" label={t('Disabled')} value={disabled} onChange={setDisabled} options={[{ value: 'false', label: t('false') }, { value: 'true', label: t('true') }]}/><Field id="user-reason" label={t('Change reason')} value={reason} onChange={setReason} wide required/><Actions><Button id="update-user" onClick={() => void mutate(() => api(`/users/${encodeURIComponent(userId)}`, { method: 'PATCH', body: JSON.stringify({ role, disabled: disabled === 'true', display_name: displayName.trim(), reason: reason.trim() }) }))}>{t('Update role/status')}</Button><Button id="delete-user" kind="danger" onClick={() => { if (globalThis.confirm(t('Delete this user?'))) void mutate(() => api(`/users/${encodeURIComponent(userId)}`, { method: 'DELETE', body: '{}' })); }}>{t('Delete user')}</Button></Actions></> : null}
     {action === 'Reset password' ? <><ResourcePicker id="user-id" label={t('User')} endpoint="/users" value={userId} onChange={setUserId} t={t} required/><Field id="user-password" label={t('New password')} hint={t('Use at least 12 characters.')} value={password} onChange={setPassword} type="password" minLength={12} maxLength={256} wide required/><Actions><Button id="set-user-password" disabled={!userId || password.length < 12} onClick={() => void mutate(async () => { const response = await api(`/users/${encodeURIComponent(userId)}/password`, { method: 'PUT', body: JSON.stringify({ password }) }); setPassword(''); return response; })}>{t('Set password')}</Button></Actions></> : null}
-  </form></div><section className="content-card user-list-card"><header><div><p className="eyebrow">{t('Organization')}</p><h2>{t('User list')}</h2></div><Button id="list-users" kind="ghost" icon="refresh" onClick={() => void refreshUsers()}>{t('Refresh users')}</Button></header>{listError ? <div className="inline-alert inline-alert-error">{listError}</div> : <DataTable data={users} t={t} pageSize={10}/>}</section></div>;
+  </form></div><section className="content-card user-list-card"><header><div><p className="eyebrow">{t('Organization')}</p><h2>{t('User list')}</h2></div><Button id="list-users" kind="ghost" icon="refresh" onClick={() => void refreshUsers()}>{t('Refresh users')}</Button></header>{listError ? <div className="inline-alert inline-alert-error">{t(errorCopy(listError))}</div> : <DataTable data={users} t={t} pageSize={10}/>}</section></div>;
 }
 
 function ProvisionWorkspace({ t, run, locale, onNavigateDevice, canExportBackup, headerActions }: { t: Translate; run: Runner; locale: Locale; onNavigateDevice: (deviceId: string) => void; canExportBackup: boolean; headerActions: HTMLElement | null }) {
   type BindingIntent = { id: string; group_id: string; expected_sn?: string | null; display_name?: string | null; ble_service_uuid: string; device_ws_url: string; network_mode: 'existing' | 'ask'; provisioning_session_id?: string | null; device_id?: string | null; status: string; failure_code?: string | null; expires_at: string };
   const initialIntentId = new URLSearchParams(globalThis.location.search).get('binding_intent') ?? '';
   const [bindingIntentId, setBindingIntentId] = useState(initialIntentId);
+  const reviewAddress = !bindingIntentId && new URLSearchParams(globalThis.location.search).get('binding_address_review') === '1';
   const [nativeExecutor, setNativeExecutor] = useState(false);
   const [bindingPath, setBindingPath] = useState<'web' | 'app'>(() => new URLSearchParams(globalThis.location.search).get('binding_path') === 'app' ? 'app' : 'web');
   const appPath = nativeExecutor || bindingPath === 'app';
@@ -230,18 +235,28 @@ function ProvisionWorkspace({ t, run, locale, onNavigateDevice, canExportBackup,
     globalThis.history.replaceState(globalThis.history.state, '', url);
   };
   const choosePath = (path: 'web' | 'app'): void => {
-    if (pathLocked) return;
+    if (creatingNative || path === (appPath ? 'app' : 'web')) return;
+    if (pathLocked) {
+      globalThis.location.assign(newBindingPathUrl(globalThis.location.href, path).href);
+      return;
+    }
     setBindingPath(path);
   };
   const [networkMode, setNetworkMode] = useState<'ask' | 'existing'>('ask');
   const [bindingIntent, setBindingIntent] = useState<BindingIntent>();
   const [groupId, setGroupId] = useState('');
   const [serial, setSerial] = useState('');
-  const [deviceWsUrl, setDeviceWsUrl] = useState('');
+  const [deviceWsOverride, setDeviceWsOverride] = useState<string>();
   const [bleServiceUuid, setBleServiceUuid] = useState('');
-  const [deviceWsCandidates, setDeviceWsCandidates] = useState<DeviceWsCandidate[]>([]);
-  const [settingsError, setSettingsError] = useState(false);
   const [settingsAttempt, setSettingsAttempt] = useState(0);
+  type DeviceAccess = { ble_service_uuid: string; preferred_device_ws_url: string; device_ws_urls: DeviceWsCandidate[]; device_ws_issue: string | null };
+  const selectedAddress = (bindingIntent?.device_ws_url ?? deviceWsOverride ?? '').trim();
+  const [addressCheck, setAddressCheck] = useState<{ address: string; attempt: number; settings?: DeviceAccess }>();
+  const currentCheck = addressCheck?.address === selectedAddress && addressCheck.attempt === settingsAttempt ? addressCheck : undefined;
+  const deviceWsUrl = bindingIntent?.device_ws_url ?? deviceWsOverride ?? currentCheck?.settings?.preferred_device_ws_url ?? '';
+  const deviceWsCandidates = addressCheck?.settings?.device_ws_urls ?? [];
+  const settingsError = Boolean(currentCheck && !currentCheck.settings);
+  const addressIssue = currentCheck?.settings?.device_ws_issue;
   const [started, setStarted] = useState(false);
   const [connectorReady, setConnectorReady] = useState(false);
   const [deviceStep, setDeviceStep] = useState(0);
@@ -255,14 +270,17 @@ function ProvisionWorkspace({ t, run, locale, onNavigateDevice, canExportBackup,
   const startRemoteConnector = useRef<StartRemoteProvisioning | undefined>(undefined);
   useEffect(() => {
     let active = true;
-    setSettingsError(false);
-    void api<{ ble_service_uuid: string; preferred_device_ws_url: string; device_ws_urls: DeviceWsCandidate[] }>('/settings/device-access').then((settings) => {
-      if (!active) return;
-      setBleServiceUuid(settings.ble_service_uuid); setDeviceWsCandidates(settings.device_ws_urls);
-      setDeviceWsUrl((currentUrl) => currentUrl || settings.preferred_device_ws_url);
-    }, () => { if (active) setSettingsError(true); });
-    return () => { active = false; };
-  }, [settingsAttempt]);
+    const request = () => {
+      const options = selectedAddress ? { method: 'POST', body: JSON.stringify({ device_ws_url: selectedAddress }) } : undefined;
+      void api<DeviceAccess>('/settings/device-access', options).then((settings) => {
+        if (!active) return;
+        setBleServiceUuid(settings.ble_service_uuid);
+        setAddressCheck({ address: selectedAddress, attempt: settingsAttempt, settings });
+      }, () => { if (active) setAddressCheck({ address: selectedAddress, attempt: settingsAttempt }); });
+    };
+    const timer = globalThis.setTimeout(request, selectedAddress ? 250 : 0);
+    return () => { active = false; globalThis.clearTimeout(timer); };
+  }, [selectedAddress, settingsAttempt]);
   useEffect(() => {
     if (!bindingIntentId) return;
     let active = true; let timer: ReturnType<typeof globalThis.setTimeout> | undefined; let delay = bindingIntentPollMs;
@@ -272,8 +290,8 @@ function ProvisionWorkspace({ t, run, locale, onNavigateDevice, canExportBackup,
     };
     const applyIntent = (intent: BindingIntent): void => {
       if (!active) return;
-      setBindingIntent(intent); setBleServiceUuid(intent.ble_service_uuid); setGroupId(intent.group_id); setSerial(intent.expected_sn ?? ''); setDeviceWsUrl(intent.device_ws_url);
-      if (intent.status === 'completed' && intent.device_id) { onNavigateDevice(intent.device_id); return; }
+      setBindingIntent(intent); setBleServiceUuid(intent.ble_service_uuid); setGroupId(intent.group_id); setSerial(intent.expected_sn ?? '');
+      if (intent.status === 'completed' && intent.device_id) return;   // keep the dialog open for Continue
       if (['pending', 'user_action', 'ble_selected', 'claimed', 'configured', 'failed', 'expired'].includes(intent.status)) schedule(false);
     };
     const loadIntent = async (): Promise<void> => {
@@ -299,18 +317,18 @@ function ProvisionWorkspace({ t, run, locale, onNavigateDevice, canExportBackup,
   const createGrant = async (): Promise<{ expires_at: string; provisioning_token: string }> => {
     if (bindingIntentId) return bindingBrowserRequest(api, bindingIntentId, 'grant');
     const expectedSn = serial.trim();
-    const created = await api<{ id: string; launch_url: string }>('/binding-intents', { method: 'POST', body: JSON.stringify({ group_id: groupId, allowed_origin: location.origin, device_ws_url: deviceWsUrl.trim(), ...(!localBluetooth ? { connector_origin: new URL(connectorUrl).origin } : {}), ...(expectedSn ? { expected_sn: expectedSn } : {}), locale }) });
+    const created = await api<{ id: string; launch_url: string }>('/binding-intents', { method: 'POST', body: JSON.stringify({ group_id: groupId, allowed_origin: location.origin, device_ws_url: deviceWsOverride?.trim(), ...(!localBluetooth ? { connector_origin: new URL(connectorUrl).origin } : {}), ...(expectedSn ? { expected_sn: expectedSn } : {}), locale }) });
     // Browser binding also needs a durable root before a device Token is issued.
     const launchToken = new URLSearchParams(new URL(created.launch_url).hash.slice(1)).get('launch');
     const intent = await api<BindingIntent>('/binding-intents/exchange', { method: 'POST', body: JSON.stringify({ launch_token: launchToken }) });
-    const url = new URL(globalThis.location.href); url.searchParams.set('binding_intent', created.id); url.searchParams.set('binding_path', 'web'); url.searchParams.set('binding_path_locked', '1'); url.hash = '';
+    const url = new URL(globalThis.location.href); url.searchParams.delete('binding_address_review'); url.searchParams.set('binding_intent', created.id); url.searchParams.set('binding_path', 'web'); url.searchParams.set('binding_path_locked', '1'); url.hash = '';
     globalThis.history.replaceState(globalThis.history.state, '', url); setBindingIntentId(created.id); setBindingIntent(intent);
     return api(`/binding-intents/${encodeURIComponent(created.id)}/grant`, { method: 'POST', body: '{}' });
   };
-  const reportError = (integrationError: unknown): void => { if (deviceStepRef.current >= 1) return; setStarted(false); setDeviceStep(0); const message = integrationError instanceof Error ? integrationError.message : 'Device selection failed unexpectedly.'; void run(() => Promise.reject(new Error(t(message)))); };
+  const reportError = (integrationError: unknown): void => { if (deviceStepRef.current >= 1) return; setStarted(false); setDeviceStep(0); const message = integrationError instanceof Error ? integrationError.message : 'Device selection failed unexpectedly.'; void run(() => Promise.reject(new Error(message))); };
   const connectorUnavailable = (): void => {
     setStarted(false);
-    void run(() => Promise.reject(new Error(t('The device connector is not ready yet. Wait a moment and try again.'))));
+    void run(() => Promise.reject(new Error('The device connector is not ready yet. Wait a moment and try again.')));
   };
   const beginBinding = (): void => {
     if (!groupId || appPath) return;
@@ -324,7 +342,7 @@ function ProvisionWorkspace({ t, run, locale, onNavigateDevice, canExportBackup,
     if (!appPath || bindingIntentId || creatingNative) return;
     setCreatingNative(true);
     try {
-      const result = await api<{ launch_url: string }>('/binding-intents', { method: 'POST', body: JSON.stringify({ group_id: groupId, allowed_origin: location.origin, device_ws_url: deviceWsUrl.trim(), ...(serial.trim() ? { expected_sn: serial.trim() } : {}), network_mode: networkMode, locale }) });
+      const result = await api<{ launch_url: string }>('/binding-intents', { method: 'POST', body: JSON.stringify({ group_id: groupId, allowed_origin: location.origin, device_ws_url: deviceWsOverride?.trim(), ...(serial.trim() ? { expected_sn: serial.trim() } : {}), network_mode: networkMode, locale }) });
       // Lock the app path only after the intent exists; a failed request must
       // leave the user free to switch back to browser binding.
       commitPath('app');
@@ -332,40 +350,56 @@ function ProvisionWorkspace({ t, run, locale, onNavigateDevice, canExportBackup,
     } finally { setCreatingNative(false); }
   };
   const intentWaiting = bindingIntent?.status === 'configured';
-  const intentExpired = bindingIntent?.status === 'expired';
-  const startNewBinding = (): void => {
-    const url = new URL(globalThis.location.href);
-    url.searchParams.delete('binding_intent'); url.hash = '';
-    globalThis.history.replaceState(globalThis.history.state, '', url);
-    setBindingIntentId(''); setBindingIntent(undefined);
+  // The dialog stays open after the device is online; the operator leaves it with Continue.
+  const bindingCompleteDeviceId = bindingIntent?.status === 'completed' ? bindingIntent.device_id ?? '' : '';
+  const serverFailure = bindingIntent?.failure_code;
+  const nativeServerFailure = ['configured:DEVICE_OPERATION_TIMEOUT', 'configured:NETWORK'].includes(serverFailure ?? '');
+  const serverConnectionFailed = serverFailure === 'SERVER_ONLINE_TIMEOUT' || nativeServerFailure;
+  const rebindIssue = bindingIntent?.status === 'expired' ? 'BINDING_EXPIRED'
+    : serverConnectionFailed ? 'SERVER_ONLINE_TIMEOUT'
+    : bindingIntent ? addressIssue : null;
+  const checkAgain = () => setSettingsAttempt((current) => current + 1);
+  const startNewBinding = () => {
+    const url = newBindingPathUrl(globalThis.location.href, appPath ? 'app' : 'web');
+    url.searchParams.set('binding_address_review', '1');
+    globalThis.location.assign(url.href);
   };
   const currentStep = appPath
-    ? intentWaiting ? 3 : bindingIntentId ? nativeExecutor ? 2 : 1 : 0
+    ? intentWaiting || serverConnectionFailed ? 3 : bindingIntentId ? nativeExecutor ? 2 : 1 : 0
     : webBindingStep(started, deviceStep, intentWaiting);
   return <div className="flow-layout binding-flow">
     <BindingHistory target={headerActions} t={t} currentId={bindingIntentId} disabled={started || creatingNative}/>
-    <Stepper steps={appPath ? ['Prepare connection', 'Approve the phone', 'Configure in app', 'Wait for device online', 'Binding complete'] : ['Connect Bluetooth', 'Connect Wi-Fi']} current={appPath ? currentStep : Math.min(currentStep, 1)} t={t}/>
-    {intentWaiting ? <section className="flow-stage"><div className="loading-panel" role="status"><span className="spinner"/><span>{t('The device configuration is complete. Waiting for the server to confirm it online. If it stays here, long-press the device button for 8 seconds to restart the device.')}</span></div></section> : !started && !(appPath && bindingIntentId) ? <BindingPreparation
-      onNavigateDevice={onNavigateDevice} t={t} appPath={appPath} localBluetooth={localBluetooth} pathLocked={pathLocked} locked={Boolean(bindingIntentId)}
+    <div className="binding-method-selector">
+      <div className="binding-method-switch" role="group" aria-label={t('Connection method')}>
+        <button type="button" aria-pressed={!appPath} disabled={creatingNative} onClick={() => choosePath('web')}>{t('Bind in browser')}</button>
+        <button type="button" aria-pressed={appPath} disabled={creatingNative} onClick={() => choosePath('app')}>{t('Bind in native app')}</button>
+      </div>
+      {bindingIntentId ? <p>{t('Switching methods starts a new binding. The current task stays in Task history.')}</p> : null}
+    </div>
+    <Stepper steps={appPath ? ['Prepare connection', 'Approve the phone', 'Configure in app', 'Wait for device online', 'Binding complete'] : ['Connect Bluetooth', 'Provision Wi-Fi', 'Wait for device online']} current={appPath ? currentStep : Math.min(currentStep, 3)} t={t}/>
+    {rebindIssue ? <BindingServerIssue t={t} issue={rebindIssue} onRebind={startNewBinding} activeNativeTask={nativeExecutor}/> : bindingCompleteDeviceId ? <section className="flow-stage"><div className="loading-panel" role="status"><span className="status-check" aria-hidden="true">✓</span><span>{t('The device is online. Click Continue for further operations.')}</span></div><div className="form-actions device-release-actions binding-complete-action"><Button onClick={() => onNavigateDevice(bindingCompleteDeviceId)}>{t('Continue')}</Button></div></section> : intentWaiting ? <section className="flow-stage"><div className="loading-panel" role="status"><span className="spinner"/><span>{t('The device configuration is complete. Waiting for the server to confirm it online. If it stays here, long-press the device button for 8 seconds to restart the device.')}</span></div></section> : !started && !(appPath && bindingIntentId) ? <BindingPreparation
+      onNavigateDevice={onNavigateDevice} t={t} appPath={appPath} localBluetooth={localBluetooth} locked={Boolean(bindingIntentId)}
       groupId={groupId} setGroupId={setGroupId} serial={serial} setSerial={setSerial}
-      deviceWsUrl={deviceWsUrl} setDeviceWsUrl={setDeviceWsUrl} candidates={deviceWsCandidates}
-      preparedIntent={Boolean(bindingIntentId)} expired={intentExpired} canExportBackup={canExportBackup}
+      deviceWsUrl={deviceWsUrl} setDeviceWsUrl={setDeviceWsOverride} candidates={deviceWsCandidates}
+      preparedIntent={Boolean(bindingIntentId)} reviewAddress={reviewAddress} canExportBackup={canExportBackup}
       networkMode={networkMode} setNetworkMode={setNetworkMode}
-      ready={!settingsError && Boolean(bleServiceUuid) && (appPath || connectorReady)} busy={creatingNative}
-      settingsError={settingsError} onRetrySettings={() => setSettingsAttempt((current) => current + 1)}
-      onChoosePath={choosePath} onStart={intentExpired ? startNewBinding : appPath ? () => { void run(createNativeIntent); } : beginBinding}
+      ready={Boolean(currentCheck?.settings) && (!bindingIntentId || Boolean(bindingIntent)) && (appPath || connectorReady)} busy={creatingNative}
+      settingsError={settingsError} addressIssue={addressIssue ?? null} onRetrySettings={checkAgain}
+      onRebind={bindingIntent ? startNewBinding : undefined}
+      onStart={appPath ? () => { void run(createNativeIntent); } : beginBinding}
     /> : null}
-    {appPath && bindingIntent ? <NativeHandoffPanel intentId={bindingIntent.id} bindingStatus={bindingIntent.status} t={t} onExecutorChange={setNativeExecutor}/> : null}
-    {!appPath ? localBluetooth ? <EmbeddedDeviceProvisioner
-      bleServiceUuid={bleServiceUuid} deviceWsUrl={deviceWsUrl.trim()} locale={locale} hidden={!started || intentWaiting}
+    {appPath && bindingIntent && currentCheck?.settings && !addressIssue && (!rebindIssue || rebindIssue === 'BINDING_EXPIRED' || nativeServerFailure) ? <NativeHandoffPanel intentId={bindingIntent.id} bindingStatus={bindingIntent.status} t={t} onExecutorChange={setNativeExecutor} onRebind={rebindIssue ? undefined : startNewBinding} recoveryOnly={nativeServerFailure}/> : null}
+    {appPath && bindingIntentId && !rebindIssue && settingsError ? <section className="flow-stage"><BindingServerIssue t={t} onRetry={checkAgain}/></section> : null}
+    {!appPath && !rebindIssue ? localBluetooth ? <EmbeddedDeviceProvisioner
+      bleServiceUuid={bleServiceUuid} deviceWsUrl={deviceWsUrl.trim()} locale={locale} hidden={!started || intentWaiting || Boolean(bindingCompleteDeviceId)}
       registerStart={(start) => { startConnector.current = start; setConnectorReady(Boolean(start)); }}
       onStepChange={setDeviceStep} onProvisioned={() => {
         setDeviceStep(3);
-        if (bindingIntentId) void api<BindingIntent>(`/binding-intents/${encodeURIComponent(bindingIntentId)}/browser`).then((intent) => { setBindingIntent(intent); if (intent.device_id) onNavigateDevice(intent.device_id); });
+        if (bindingIntentId) void api<BindingIntent>(`/binding-intents/${encodeURIComponent(bindingIntentId)}/browser`).then((intent) => setBindingIntent(intent));
       }} onAlreadyClaimed={onNavigateDevice} onError={reportError}
     /> : <RemoteDeviceProvisioner
       bleServiceUuid={bleServiceUuid} deviceWsUrl={deviceWsUrl.trim()} locale={locale} connectorUrl={connectorUrl}
-      hidden={!started || intentWaiting} registerStart={(start) => { startRemoteConnector.current = start; setConnectorReady(Boolean(start)); }}
+      hidden={!started || intentWaiting || Boolean(bindingCompleteDeviceId)} registerStart={(start) => { startRemoteConnector.current = start; setConnectorReady(Boolean(start)); }}
       onProvisioned={() => setDeviceStep(3)} onAlreadyClaimed={onNavigateDevice}
     /> : null}
   </div>;
@@ -395,13 +429,14 @@ function formatStorageBytes(value: number): string {
   return `${size >= 10 || unit === 0 ? size.toFixed(unit === 0 ? 0 : 1) : size.toFixed(2)} ${units[unit]}`;
 }
 
-function formatStoragePercent(value: number): string {
+function formatStoragePercent(value: number, locale: Locale): string {
   const percent = Math.max(0, value * 100);
   if (percent > 0 && percent < 0.1) return '<0.1%';
-  return `${percent.toLocaleString(undefined, { maximumFractionDigits: 1 })}%`;
+  return percent.toLocaleString(locale, { maximumFractionDigits: 1 }) + '%';
 }
 
 function StorageWorkspace({ t, run }: { t: Translate; run: Runner }) {
+  const locale = useContext(LocaleContext);
   const [state, setState] = useState<StorageState>();
   const [loadError, setLoadError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -423,7 +458,7 @@ function StorageWorkspace({ t, run }: { t: Translate; run: Runner }) {
   };
   useEffect(() => { void refresh(); }, []);
   if (loading && !state) return <div className="loading-panel" role="status"><span className="spinner"/><span>{t('Loading storage configuration…')}</span></div>;
-  if (!state) return <div className="error-panel" role="alert"><span className="error-mark">!</span><div><strong>{t('Storage configuration could not be loaded')}</strong><p>{loadError}</p><Button readOnlySafe kind="secondary" icon="refresh" onClick={() => void refresh()}>{t('Try again')}</Button></div></div>;
+  if (!state) return <div className="error-panel" role="alert"><span className="error-mark">!</span><div><strong>{t('Storage configuration could not be loaded')}</strong><p>{t(errorCopy(loadError))}</p><Button readOnlySafe kind="secondary" icon="refresh" onClick={() => void refresh()}>{t('Try again')}</Button></div></div>;
   const logicalUsage = state.max_storage_bytes > 0 ? state.stored_bytes / state.max_storage_bytes : 0;
   const physicalUsage = state.capacity?.usedRatio ?? null;
   const displayUsage = Math.max(0, Math.min(1, logicalUsage));
@@ -440,13 +475,13 @@ function StorageWorkspace({ t, run }: { t: Translate; run: Runner }) {
     s3_direct: { title: 'S3 direct', description: 'The device uploads to S3 with temporary signed requests; production requires this mode.' },
   };
   return <div className="storage-workspace">
-    {loadError ? <div className="inline-alert inline-alert-error" role="alert">{loadError}</div> : null}
+    {loadError ? <div className="inline-alert inline-alert-error" role="alert">{t(errorCopy(loadError))}</div> : null}
     <section className="storage-overview-grid">
       <article className="content-card storage-capacity-card">
         <header><div><p className="eyebrow">{t(state.scope === 'group' ? 'Group storage usage' : 'Platform storage usage')}</p><h2>{formatStorageBytes(state.stored_bytes)} <small>{t('stored')}</small></h2></div><span className={`storage-health storage-health-${storageAtRisk}`}>{t(storageAtRisk === 'stop' ? 'Writes stopped' : storageAtRisk === 'warning' ? 'Near capacity' : 'Capacity healthy')}</span></header>
         <div className="storage-meter" role="progressbar" aria-label={t(state.scope === 'group' ? 'Group storage usage' : 'Platform storage usage')} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, Number((displayUsage * 100).toFixed(1)))}><span style={{ width: `${displayUsage * 100}%` }}/></div>
-        <div className="storage-meter-labels"><span>{t('{percent} of the configured limit used', { percent: formatStoragePercent(logicalUsage) })}</span><span>{state.scope === 'group' ? t('Usage is scoped to your group; capacity limits are shared by the deployment.') : t('{remaining} remaining within the configured limit', { remaining: formatStorageBytes(Math.max(0, state.max_storage_bytes - state.stored_bytes)) })}</span></div>
-        {physicalUsage !== null && state.capacity ? <div className="physical-capacity"><div><span>{t('Host disk usage')}</span><strong>{formatStoragePercent(physicalUsage)}</strong></div><div className="physical-capacity-meter" role="progressbar" aria-label={t('Host disk usage')} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(physicalUsage * 100)}><span style={{ width: `${Math.min(1, physicalUsage) * 100}%` }}/><i className="warning-mark" style={{ left: `${state.warning_ratio * 100}%` }}/><i className="stop-mark" style={{ left: `${state.stop_ratio * 100}%` }}/></div><small>{t('{available} physical space available; this includes files outside Voicecan.', { available: formatStorageBytes(state.capacity.available) })}</small></div> : <div className="physical-capacity physical-capacity-external"><span>{t(state.scope === 'group' ? 'Host disk usage is restricted to administrators.' : 'Physical capacity is managed by the object store')}</span></div>}
+        <div className="storage-meter-labels"><span>{t('{percent} of the configured limit used', { percent: formatStoragePercent(logicalUsage, locale) })}</span><span>{state.scope === 'group' ? t('Usage is scoped to your group; capacity limits are shared by the deployment.') : t('{remaining} remaining within the configured limit', { remaining: formatStorageBytes(Math.max(0, state.max_storage_bytes - state.stored_bytes)) })}</span></div>
+        {physicalUsage !== null && state.capacity ? <div className="physical-capacity"><div><span>{t('Host disk usage')}</span><strong>{formatStoragePercent(physicalUsage, locale)}</strong></div><div className="physical-capacity-meter" role="progressbar" aria-label={t('Host disk usage')} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(physicalUsage * 100)}><span style={{ width: `${Math.min(1, physicalUsage) * 100}%` }}/><i className="warning-mark" style={{ left: `${state.warning_ratio * 100}%` }}/><i className="stop-mark" style={{ left: `${state.stop_ratio * 100}%` }}/></div><small>{t('{available} physical space available; this includes files outside Voicecan.', { available: formatStorageBytes(state.capacity.available) })}</small></div> : <div className="physical-capacity physical-capacity-external"><span>{t(state.scope === 'group' ? 'Host disk usage is restricted to administrators.' : 'Physical capacity is managed by the object store')}</span></div>}
         <dl className="storage-stat-grid"><div><dt>{t('Configured upper limit')}</dt><dd>{formatStorageBytes(state.max_storage_bytes)}</dd></div><div><dt>{t('Single file limit')}</dt><dd>{formatStorageBytes(state.max_file_bytes)}</dd></div><div><dt>{t('Active transfers')}</dt><dd>{state.active_transfers.toLocaleString()}</dd></div></dl>
       </article>
       <aside className="content-card storage-driver-card"><span className="storage-driver-icon"><Icon name="storage" size={24}/></span><p className="eyebrow">{t('Storage type')}</p><h2>{t(drivers[state.driver].title)}</h2><p>{t(drivers[state.driver].description)}</p><dl><div><dt>{t('Configuration source')}</dt><dd>{t('Deployment environment')}</dd></div><div><dt>{t('Deployment profile')}</dt><dd>{t(state.deployment_profile)}</dd></div></dl><div className="impact-note"><strong>{t('Restart required to change storage type')}</strong><p>{t('Set VOICECAN_STORAGE_DRIVER and the matching storage credentials in the deployment environment, then restart the server. Runtime limits below do not require a restart.')}</p></div></aside>
@@ -461,15 +496,6 @@ function StorageWorkspace({ t, run }: { t: Translate; run: Runner }) {
       <Actions><Button id="save-storage-settings" icon="check" disabled={!valid} onClick={() => void run(() => api<StorageState>('/admin/storage', { method: 'PATCH', body: JSON.stringify({ max_storage_bytes: maxBytes, warning_ratio: warningRatio, stop_ratio: stopRatio, reason: reason.trim() }) })).then((updated) => { if (updated) { applyState(updated); setReason(''); } })}>{t('Save storage policy')}</Button></Actions>
     </form></section>
   </div>;
-}
-
-function ReleaseWorkspace({ t, run }: { t: Translate; run: Runner }) {
-  const [deviceId, setDeviceId] = useState(() => new URLSearchParams(globalThis.location.search).get('device') ?? '');
-  const [reason, setReason] = useState('');
-  const [acknowledged, setAcknowledged] = useState(false);
-  const [grant, setGrant] = useState<{ expires_at: string; transfer_token: string }>();
-  const steps = ['Select device', 'Review impact', 'Create transfer grant', 'Nearby confirmation'];
-  return <div className="flow-layout"><FlowHeader eyebrow={t('Controlled transfer')} title={t('Release a device')} description={t('Transfer control without erasing recordings or exposing the existing device credential.')} icon="transfer"/><Stepper steps={steps} current={grant ? 3 : acknowledged ? 2 : deviceId ? 1 : 0} t={t}/><div className="flow-stage">{!grant ? <form className="form-grid" onSubmit={(event) => event.preventDefault()}><ResourcePicker id="release-device" label={t('Device')} endpoint="/devices" value={deviceId} onChange={setDeviceId} t={t} required/><Field id="release-reason" label={t('Transfer reason')} value={reason} onChange={setReason} wide required/><label className="acknowledgement field-wide"><input type="checkbox" checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)}/><span><strong>{t('I understand the impact')}</strong><small>{t('Recordings remain stored. Existing successful webhook deliveries cannot be recalled.')}</small></span></label><Actions><Button id="create-release" kind="danger" disabled={!deviceId || !reason.trim() || !acknowledged} onClick={() => void run(async () => { const response = await api<{ expires_at: string; transfer_token: string }>(`/devices/${encodeURIComponent(deviceId)}/transfer-out-sessions`, { method: 'POST', body: JSON.stringify({ allowed_origin: location.origin, reason: reason.trim() }) }); setGrant(response); return response; })}>{t('Create 5-minute release grant')}</Button></Actions></form> : <div className="grant-handoff compact"><div className="device-visual release"><span className="device-body"><i/><b/></span><span className="connection-ring"/></div><div><span className="status-pill status-warning">{t('Physical confirmation required')}</span><h3>{t('Continue near the selected device')}</h3><p>{t('Copy the one-time grant and complete the BLE acknowledgment on the device page before {expires}.', { expires: new Date(grant.expires_at).toLocaleString() })}</p><div className="grant-code"><span>{t('One-time grant')}</span><code>{grant.transfer_token}</code></div><div className="handoff-actions"><Button icon="copy" onClick={() => void run(async () => { await navigator.clipboard.writeText(grant.transfer_token); return true; })}>{t('Copy transfer grant')}</Button><Button kind="secondary" onClick={() => window.open('/device', '_blank', 'noopener,noreferrer')}>{t('Open device flow')}</Button></div></div></div>}</div></div>;
 }
 
 function InspectorWorkspace({ t, run }: { t: Translate; run: Runner }) {

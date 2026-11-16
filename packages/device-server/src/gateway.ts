@@ -22,11 +22,44 @@ type RecordTransferProgress = (fileId: string, transferred: number, expectedSize
 type DebugLog = (event: string, details: Record<string, unknown>, level?: 'debug' | 'info' | 'warn') => void;
 export type GatewayOtaPackage = { version: string; size: number; crc16: number; content: Uint8Array; force?: boolean };
 type StatusEventKind = 'device_info' | 'device_status' | 'device_storage' | 'device_battery';
-type GatewayTimingOptions = { inventoryTimeoutMs?: number; statusQueryTimeoutMs?: number; transferTimeoutMs?: number; livenessTimeoutMs?: number; transferPriorityGraceMs?: number; transferBusyRetryMs?: number; transferResumeGraceMs?: number };
+type GatewayTimingOptions = { inventoryTimeoutMs?: number; statusQueryTimeoutMs?: number; transferTimeoutMs?: number; transferRelayNoProgressMs?: number; livenessTimeoutMs?: number; transferPriorityGraceMs?: number; transferBusyRetryMs?: number; transferResumeGraceMs?: number };
 type InventoryRequest = { commandId: string | null; startSessionId: number };
+type RecordingSelectionResult = 'queued' | 'offline' | 'busy' | 'changed';
 type InventoryState = { commandId: string | null; requestStart: number; total: number | null; nextOffset: number; files: FileDescriptor[]; transferFiles: FileDescriptor[] };
-type ActiveTransfer = { fileId: string; sessionId: number; attribute: number; expectedSize: number; requestedAt: number; offset: number; uploadUrl: string; busyRetries: number };
+type ActiveTransfer = { fileId: string; sessionId: number; attribute: number; expectedSize: number; requestedAt: number; offset: number; uploadUrl: string; busyRetries: number; relay: boolean; lastProgressAt: number };
 type GatewayLane = 'connection' | 'control' | 'status' | 'file' | 'ota';
+
+function recordingSelection(value: unknown): string[] | null {
+  if (typeof value !== 'string') return null;
+  try {
+    const ids: unknown = JSON.parse(value);
+    return Array.isArray(ids) && ids.every((id) => typeof id === 'string') ? ids : [];
+  } catch { return []; }
+}
+
+async function persistRecordingSelection(
+  db: Database, deviceId: string, ownershipEpoch: number, connectionEpoch: number | null, fileIds: readonly string[] | null,
+): Promise<'updated' | 'unchanged' | 'changed'> {
+  const hasFiles = Boolean(fileIds?.length);
+  const connectionGuard = connectionEpoch === null ? 'online=0' : `connection_epoch=?${hasFiles ? ' AND online=1' : ''}`;
+  const where = `id=? AND ownership_epoch=? AND ${connectionGuard} AND claim_status='active' AND deleted_at IS NULL`;
+  const deviceParams = [deviceId, ownershipEpoch, ...(connectionEpoch === null ? [] : [connectionEpoch])];
+  const checkedIds = fileIds?.length ? `AND (SELECT COUNT(*) FROM recording_files f
+    WHERE f.device_id=devices.id AND f.credential_epoch=devices.credential_epoch AND f.deletion_status='active'
+      AND f.status='pending' AND f.id IN (${fileIds.map(() => '?').join(',')}))=?` : '';
+  // A repeated preference write must preserve an existing manual batch.
+  const modeGuard = fileIds === null ? 'AND recording_sync_selection IS NOT NULL'
+    : !hasFiles ? 'AND recording_sync_selection IS NULL' : '';
+  const now = timestamp();
+  const updated = await db.run(`UPDATE devices SET recording_sync_selection=?,sync_round_total=?,
+    sync_round_completed=0,sync_round_started_at=?,updated_at=? WHERE ${where} ${checkedIds} ${modeGuard}`,
+  [fileIds === null ? null : JSON.stringify(fileIds), fileIds?.length ?? 0, now, now, ...deviceParams,
+    ...(fileIds?.length ? [...fileIds, fileIds.length] : [])]);
+  if (updated.changes === 1) return 'updated';
+  if (hasFiles) return 'changed';
+  const current = await db.get<Row>(`SELECT recording_sync_selection FROM devices WHERE ${where}`, deviceParams);
+  return current && (current.recording_sync_selection === null) === (fileIds === null) ? 'unchanged' : 'changed';
+}
 
 export type DeviceStatusNotice = {
   type: 'device.status';
@@ -89,11 +122,15 @@ const transferBusyRetryLimit = 4;
 const transferResumeGraceDefaultMs = 10_000;
 const transferTimeoutFloorMs = 2 * 60_000;
 const transferTimeoutCeilingMs = 45 * 60_000;
+// A relay transfer is Device-driven. If the Device stops sending, the total
+// transfer watchdog is far too slow to unblock the lane and resume from the
+// committed relay offset. Direct uploads do not support resume and keep the
+// existing total timeout only.
+const transferRelayNoProgressDefaultMs = 15_000;
 const transferMinimumBytesPerSecond = 16 * 1_024;
 const inboundQueueHighWatermarkBytes = 128 * 1024;
 // OTA is pushed Server -> Device. The Device's WSS PDU caps the data payload at
-// 1484 bytes (1500 tx buffer - 10 uprotocol overhead - 6 ota_data_pkt_t header),
-// so 1480 leaves a 4-byte margin. The Device does not ack each chunk (its receive
+// 1484 bytes, so 1480 leaves a 4-byte margin. The Device does not ack each chunk (its receive
 // queue is depth 10 and it re-requests an offset only on overflow), so the Server
 // streams the whole image in batches and only yields between batches. A single
 // setTimeout(1) per chunk costs ~10 ms of event-loop scheduling, which caps the
@@ -156,6 +193,7 @@ class DeviceActor {
   #resolveBindReady!: () => void;
   #controlStarting = false;
   #transferStarting = false;
+  #selectionChanging = false;
   #queued = 0;
   #queuedBytes = 0;
   #inboundPaused = false;
@@ -172,6 +210,7 @@ class DeviceActor {
   #queuedTransferKeys = new Set<string>();
   #activeTransfer: ActiveTransfer | null = null;
   #transferTimer: ReturnType<typeof setTimeout> | null = null;
+  #transferProgressTimer: ReturnType<typeof setTimeout> | null = null;
   #transferGapTimer: ReturnType<typeof setTimeout> | null = null;
   #nextTransferNotBefore = 0;
   #lastTransferFinishedAt: number | null = null;
@@ -212,6 +251,7 @@ class DeviceActor {
     private readonly inventoryTimeoutMs: number,
     private readonly statusQueryTimeoutMs: number,
     private readonly transferTimeoutMs: number | undefined,
+    private readonly transferNoProgressTimeoutMs: number,
     private readonly livenessTimeoutMs: number,
     private readonly transferPriorityGraceMs: number,
     private readonly transferBusyRetryMs: number,
@@ -311,10 +351,9 @@ class DeviceActor {
     }
   }
 
-  // The protocol SID is already decoded by the reviewed Core into event kinds:
-  // 0x01 connection, 0x02 device/status, 0x03 recording control, 0x04 file
-  // sync, 0x05 OTA. Keep each service on its own serial lane so a slow file
-  // write cannot delay a heartbeat or a recording acknowledgement.
+  // The reviewed Core decodes each frame into an event kind. Keep each service on
+  // its own serial lane so a slow file write cannot delay a heartbeat or a
+  // recording acknowledgement.
   #laneFor(event: GatewayEvent): GatewayLane {
     switch (event.kind) {
       case 'bind_confirmed': case 'time_synced': case 'heartbeat': return 'connection';
@@ -413,6 +452,30 @@ class DeviceActor {
     return this.requestInventory(commandId, lastSessionId > 0 ? lastSessionId + 1 : 0);
   }
 
+  async setRecordingSelection(fileIds: readonly string[] | null, ownershipEpoch: number): Promise<RecordingSelectionResult> {
+    const hasFiles = Boolean(fileIds?.length);
+    if (this.#closed || (hasFiles && !this.#confirmed)) return 'offline';
+    if (this.#selectionChanging || this.#transferStarting || (hasFiles && this.hasActiveTransfer())) return 'busy';
+    this.#selectionChanging = true;
+    try {
+      const result = await persistRecordingSelection(this.db, this.deviceId, ownershipEpoch, this.connectionEpoch, fileIds);
+      if (result === 'changed') return this.#closed ? 'offline' : 'changed';
+      if (result === 'unchanged') return 'queued';
+
+      this.#transferQueue = [];
+      this.#queuedTransferKeys.clear();
+      if (this.#confirmed) {
+        if (fileIds === null) await this.#updateSyncRound();
+        await this.#queueIncompleteFiles([], { includeSelected: fileIds !== null });
+      }
+      return 'queued';
+    } finally {
+      this.#selectionChanging = false;
+      this.#background(this.#startNextTransfer());
+      this.#startNextInventory();
+    }
+  }
+
   requestInventory(commandId: string | null, startSessionId = 0): boolean {
     if (this.#closed) return false;
     if (this.#inventory) {
@@ -487,7 +550,7 @@ class DeviceActor {
     // Keep the high-volume transfer lane contiguous. A queued inventory waits
     // until the transfer queue drains instead of consuming the device's next
     // command tick and pushing the next file out by a full tick.
-    if (!this.#confirmed || this.#inventory || this.#activeStatusQuery || this.#activeTransfer || this.#transferQueue.length > 0 || this.#activeControl || this.#activeOta || this.#controlQueue.length > 0 || this.#pendingInventories.length === 0) return;
+    if (!this.#confirmed || this.#selectionChanging || this.#inventory || this.#activeStatusQuery || this.#activeTransfer || this.#transferQueue.length > 0 || this.#activeControl || this.#activeOta || this.#controlQueue.length > 0 || this.#pendingInventories.length === 0) return;
     const next = this.#pendingInventories.shift()!;
     this.#inventory = { commandId: next.commandId, requestStart: next.startSessionId, total: null, nextOffset: 0, files: [], transferFiles: [] };
     this.#sendInventoryPage();
@@ -705,13 +768,29 @@ class DeviceActor {
       await this.#finishOta(false, `DEVICE_OTA_STATUS_${event.result.toString(16).padStart(2, '0').toUpperCase()}`); return;
     }
     if (event.kind === 'filesystem_ready') {
+      // The device emits this after the eMMC has left U-disk mode. Resume both
+      // discovery and any pending/failed transfers even if the inventory request
+      // later times out; the transfer queue is deduplicated and will not start
+      // until the inventory lane releases.
+      this.debug('device filesystem ready; resuming inventory and pending transfers', { device_id: this.deviceId, connection_epoch: this.connectionEpoch }, 'info');
       this.requestInventory(null, 0);
       this.requestStatus();
+      void this.#queueIncompleteFiles().catch((error: unknown) => this.debug('device filesystem recovery queue failed', { device_id: this.deviceId, connection_epoch: this.connectionEpoch, error: error instanceof Error ? error.message : String(error) }, 'warn'));
       return;
     }
     if (event.kind === 'file_list_error') {
       const inventory = this.#inventory;
-      if (inventory && inventory.requestStart === event.requestStart) await this.#expireInventory(inventory, `DEVICE_FILE_LIST_${event.result.toString(16).padStart(2, '0').toUpperCase()}`);
+      if (!inventory) return;
+      // Firmware v0.7.x reports a filesystem rejection (for example while the
+      // eMMC is exported as a U-disk) with a zero session id. The regular
+      // inventory response still carries the requested session id. Treat the
+      // legacy zero request id as belonging to the only active inventory so
+      // the command fails immediately instead of waiting for the 60 s timeout.
+      if (inventory.requestStart !== event.requestStart && event.requestStart !== 0) {
+        this.debug('device file inventory error ignored for stale request', { device_id: this.deviceId, connection_epoch: this.connectionEpoch, request_start: inventory.requestStart, error_request_start: event.requestStart, result: event.result }, 'warn');
+        return;
+      }
+      await this.#expireInventory(inventory, `DEVICE_FILE_LIST_${event.result.toString(16).padStart(2, '0').toUpperCase()}`);
       return;
     }
     if (event.kind === 'new_file') {
@@ -752,14 +831,18 @@ class DeviceActor {
     if (event.result === 0 && event.content.byteLength > 0) {
       if (event.size > 0 && event.size !== active.expectedSize) throw new Error('DEVICE_REPORTED_SIZE_MISMATCH');
       await this.appendRelay(active.fileId, event.offset, event.content, active.expectedSize);
+      active.lastProgressAt = Date.now();
       this.#armTransferTimeout(active);
+      this.#armTransferNoProgressTimeout(active);
     } else if (event.result === 0 && event.content.byteLength === 0) {
       if (event.size !== active.expectedSize || event.offset < 0 || event.offset > active.expectedSize) throw new Error('DEVICE_REPORTED_SIZE_MISMATCH');
       // Empty batches report uploaded bytes, including initial progress at zero.
       // Completion requires all expected bytes, not merely a success result.
       if (event.offset < active.expectedSize) {
         this.recordTransferProgress(active.fileId, event.offset, active.expectedSize);
+        active.lastProgressAt = Date.now();
         this.#armTransferTimeout(active);
+        this.#armTransferNoProgressTimeout(active);
         this.debug('device file transfer progress received', {
           device_id: this.deviceId, connection_epoch: this.connectionEpoch,
           file_id: active.fileId, session_id: active.sessionId,
@@ -894,12 +977,13 @@ class DeviceActor {
     if (file.size <= 0 || file.size > this.maxFileBytes || file.attribute < 0 || file.attribute > 2) return false;
     const device = await this.db.get<Row>("SELECT * FROM devices WHERE id=? AND connection_epoch=? AND claim_status='active' AND deleted_at IS NULL", [this.deviceId, this.connectionEpoch]);
     if (!device) return false;
+    const selection = recordingSelection(device.recording_sync_selection);
     const candidate = await this.db.get<Row>('SELECT * FROM recording_files WHERE device_id=? AND credential_epoch=? AND session_id=? AND attribute=? ORDER BY revision DESC LIMIT 1', [this.deviceId, device.credential_epoch, file.sessionId, file.attribute]);
     if (candidate && Number(candidate.expected_size) === file.size) {
       if (candidate.status === 'synced') return false;
       if (['pending', 'syncing', 'failed'].includes(String(candidate.status))) {
         if (await this.#inheritSyncedFile(file, device, candidate)) return false;
-        if (enqueue) await this.#queueTransfer(file, front);
+        if (enqueue && (selection === null || selection.includes(String(candidate.id)))) await this.#queueTransfer(file, front);
         return true;
       }
       if (candidate.status === 'identity_conflict') return false;
@@ -908,10 +992,10 @@ class DeviceActor {
     const fileId = `file_${randomUUID()}`; const revision = candidate ? Number(candidate.revision) + 1 : 1; const conflict = Boolean(candidate); const now = timestamp(); const media = reviewedRecordingMedia(device, file.attribute);
     await this.db.run('INSERT INTO recording_files(id,device_id,credential_epoch,session_id,attribute,revision,expected_size,status,error_code,media_container,media_codec,media_content_type,media_filename_extension,encoding_profile,media_metadata_source,source_firmware_version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [fileId, this.deviceId, device.credential_epoch, file.sessionId, file.attribute, revision, file.size, conflict ? 'identity_conflict' : 'pending', conflict ? 'FILE_IDENTITY_CONFLICT' : null, media.container, media.codec, media.content_type, media.filename_extension, media.encoding_profile, media.source, device.firmware_version ?? null, now, now]);
     if (conflict) return false;
-    if (!this.#inventory && !this.#scanFinalizing) await this.#registerNewFileInRound();
+    if (selection === null && !this.#inventory && !this.#scanFinalizing) await this.#registerNewFileInRound();
     const row = await this.db.get<Row>('SELECT * FROM recording_files WHERE id=?', [fileId]);
     await this.emitEvent(device, 'recording.discovered', { file_id: fileId, device_id: this.deviceId, session_id: file.sessionId, attribute: file.attribute, file_size: file.size, ...recordingEventFacts(row!) });
-    if (enqueue && row) await this.#queueTransfer(file, front);
+    if (selection === null && enqueue && row) await this.#queueTransfer(file, front);
     return true;
   }
 
@@ -967,8 +1051,12 @@ class DeviceActor {
   }
 
   async #updateSyncRound(): Promise<void> {
-    const device = await this.db.get<Row>('SELECT credential_epoch,sync_round_total,sync_round_completed FROM devices WHERE id=?', [this.deviceId]);
+    const device = await this.db.get<Row>('SELECT credential_epoch,sync_round_total,sync_round_completed,recording_sync_selection FROM devices WHERE id=?', [this.deviceId]);
     if (!device) return;
+    if (recordingSelection(device.recording_sync_selection) !== null) {
+      await this.db.run('UPDATE devices SET initial_scan_completed_at=COALESCE(initial_scan_completed_at,?) WHERE id=? AND connection_epoch=?', [timestamp(), this.deviceId, this.connectionEpoch]);
+      return;
+    }
     const remaining = await this.db.get<{ count: number }>("SELECT COUNT(*) AS count FROM recording_files WHERE device_id=? AND credential_epoch=? AND deletion_status='active' AND status IN ('pending','syncing','failed')", [this.deviceId, device.credential_epoch]);
     const count = Number(remaining?.count ?? 0);
     const currentTotal = Number(device.sync_round_total ?? 0);
@@ -985,7 +1073,7 @@ class DeviceActor {
     }
     const now = timestamp();
     const startsNewRound = roundFinished && count > 0;
-    await this.db.run("UPDATE devices SET sync_round_total=?,sync_round_completed=?,sync_round_started_at=CASE WHEN ?=1 THEN ? ELSE COALESCE(sync_round_started_at,?) END,initial_scan_completed_at=COALESCE(initial_scan_completed_at,?),updated_at=? WHERE id=?", [total, Math.min(completed, total), startsNewRound ? 1 : 0, now, now, now, now, this.deviceId]);
+    await this.db.run("UPDATE devices SET sync_round_total=?,sync_round_completed=?,sync_round_started_at=CASE WHEN ?=1 THEN ? ELSE COALESCE(sync_round_started_at,?) END,initial_scan_completed_at=COALESCE(initial_scan_completed_at,?),updated_at=? WHERE id=? AND recording_sync_selection IS NULL", [total, Math.min(completed, total), startsNewRound ? 1 : 0, now, now, now, now, this.deviceId]);
   }
 
   async #registerNewFileInRound(): Promise<void> {
@@ -994,16 +1082,22 @@ class DeviceActor {
       sync_round_total=CASE WHEN sync_round_completed>=sync_round_total THEN 1 ELSE sync_round_total+1 END,
       sync_round_completed=CASE WHEN sync_round_completed>=sync_round_total THEN 0 ELSE sync_round_completed END,
       sync_round_started_at=CASE WHEN sync_round_completed>=sync_round_total THEN ? ELSE COALESCE(sync_round_started_at,?) END,
-      updated_at=? WHERE id=?`, [now, now, now, this.deviceId]);
+      updated_at=? WHERE id=? AND recording_sync_selection IS NULL`, [now, now, now, this.deviceId]);
   }
 
-  async #queueIncompleteFiles(discovered: FileDescriptor[] = []): Promise<void> {
+  async #queueIncompleteFiles(discovered: FileDescriptor[] = [], options: { includeSelected?: boolean } = {}): Promise<void> {
     if (this.#closed) return;
-    const device = await this.db.get<Row>("SELECT credential_epoch FROM devices WHERE id=? AND connection_epoch=? AND claim_status='active' AND deleted_at IS NULL", [this.deviceId, this.connectionEpoch]);
+    const device = await this.db.get<Row>("SELECT credential_epoch,recording_sync_selection FROM devices WHERE id=? AND connection_epoch=? AND claim_status='active' AND deleted_at IS NULL", [this.deviceId, this.connectionEpoch]);
     if (!device) return;
-    const stored = await this.db.all<Row>("SELECT session_id,attribute,expected_size FROM recording_files WHERE device_id=? AND credential_epoch=? AND deletion_status='active' AND status IN ('pending','syncing','failed')", [this.deviceId, device.credential_epoch]);
+    const selection = recordingSelection(device.recording_sync_selection);
+    if (selection?.length === 0) return;
+    // A manual batch runs once, when the operator selects it. Reconnecting or
+    // scanning again must not restart it while automatic sync is off.
+    if (selection !== null && options.includeSelected !== true) return;
+    const selectedFilter = selection ? ` AND id IN (${selection.map(() => '?').join(',')})` : '';
+    const stored = await this.db.all<Row>("SELECT session_id,attribute,expected_size FROM recording_files WHERE device_id=? AND credential_epoch=? AND deletion_status='active' AND status IN ('pending','syncing','failed')" + selectedFilter, [this.deviceId, device.credential_epoch, ...(selection ?? [])]);
     const merged = new Map<string, FileDescriptor>();
-    for (const file of discovered) merged.set(`${file.sessionId}:${file.attribute}`, file);
+    if (selection === null) for (const file of discovered) merged.set(`${file.sessionId}:${file.attribute}`, file);
     for (const file of stored) merged.set(`${Number(file.session_id)}:${Number(file.attribute)}`, { sessionId: Number(file.session_id), attribute: Number(file.attribute), size: Number(file.expected_size) });
     const files = [...merged.values()].sort((left, right) => right.sessionId - left.sessionId || left.attribute - right.attribute);
     for (const file of files) {
@@ -1052,7 +1146,7 @@ class DeviceActor {
   }
 
   async #startNextTransfer(): Promise<void> {
-    if (this.#transferStarting) return;
+    if (this.#transferStarting || this.#selectionChanging) return;
     this.#transferStarting = true;
     try {
       while (!this.#closed) {
@@ -1074,7 +1168,27 @@ class DeviceActor {
         const device = await this.db.get<Row>("SELECT * FROM devices WHERE id=? AND connection_epoch=? AND claim_status='active' AND deleted_at IS NULL", [this.deviceId, this.connectionEpoch]);
         const candidate = device ? await this.db.get<Row>("SELECT * FROM recording_files WHERE device_id=? AND credential_epoch=? AND session_id=? AND attribute=? AND status IN ('pending','syncing','failed') ORDER BY revision DESC LIMIT 1", [this.deviceId, device.credential_epoch, file.sessionId, file.attribute]) : null;
         if (!device || !candidate || Number(candidate.expected_size) !== file.size) continue;
-        const plan = await this.planUpload(device, candidate, this.deviceHttpBaseUrl);
+        const selection = recordingSelection(device.recording_sync_selection);
+        if (selection !== null && !selection.includes(String(candidate.id))) continue;
+        let plan;
+        try {
+          plan = await this.planUpload(device, candidate, this.deviceHttpBaseUrl);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          this.debug('device transfer planning failed', { device_id: this.deviceId, connection_epoch: this.connectionEpoch, file_id: candidate.id, session_id: file.sessionId, attribute: file.attribute, expected_size: file.size, error: message }, 'warn');
+          if (this.#closed) return;
+          this.#transferQueue.unshift(file);
+          this.#queuedTransferKeys.add(`${file.sessionId}:${file.attribute}`);
+          this.#nextTransferNotBefore = Date.now() + 30_000;
+          if (!this.#transferGapTimer) {
+            this.#transferGapTimer = setTimeout(() => {
+              this.#transferGapTimer = null;
+              this.#background(this.#startNextTransfer());
+            }, 30_000);
+            this.#transferGapTimer.unref();
+          }
+          return;
+        }
         if (!plan) continue;
         const exclusiveControlActive = this.#hasExclusiveControlActive();
         const exclusiveControlQueued = this.#hasExclusiveControlQueued();
@@ -1084,8 +1198,9 @@ class DeviceActor {
           return;
         }
         if (this.#closed) return;
-        this.#activeTransfer = { fileId: plan.fileId, sessionId: file.sessionId, attribute: file.attribute, expectedSize: file.size, requestedAt: Date.now(), offset: plan.offset ?? 0, uploadUrl: plan.uploadUrl, busyRetries: 0 };
+        this.#activeTransfer = { fileId: plan.fileId, sessionId: file.sessionId, attribute: file.attribute, expectedSize: file.size, requestedAt: Date.now(), offset: plan.offset ?? 0, uploadUrl: plan.uploadUrl, busyRetries: 0, relay: plan.uploadUrl.length === 0, lastProgressAt: Date.now() };
         this.#armTransferTimeout(this.#activeTransfer);
+        this.#armTransferNoProgressTimeout(this.#activeTransfer);
         const request = this.core.requestFileTransfer({ sessionId: file.sessionId, offset: plan.offset ?? 0, attribute: file.attribute, uploadUrl: plan.uploadUrl });
         const socketBufferedBefore = this.socket.bufferedAmount ?? null;
         const sendStartedAt = Date.now();
@@ -1146,10 +1261,45 @@ class DeviceActor {
     return true;
   }
 
-  async #finishActiveTransfer(outcome: string): Promise<void> {
+  #armTransferNoProgressTimeout(active: ActiveTransfer): void {
+    if (!active.relay) return;
+    if (this.#transferProgressTimer) { clearTimeout(this.#transferProgressTimer); this.#transferProgressTimer = null; }
+    this.#transferProgressTimer = setTimeout(() => {
+      this.#background(this.#expireRelayNoProgress(active.fileId));
+    }, this.transferNoProgressTimeoutMs);
+    this.#transferProgressTimer.unref();
+  }
+
+  async #expireRelayNoProgress(fileId: string): Promise<void> {
+    const active = this.#activeTransfer;
+    if (!active || active.fileId !== fileId || !active.relay || this.#closed) return;
+    this.#transferProgressTimer = null;
+    const errorCode = 'DEVICE_TRANSFER_RELAY_NO_PROGRESS';
+    this.debug('device relay transfer made no progress; resuming from relay offset', {
+      device_id: this.deviceId, connection_epoch: this.connectionEpoch,
+      file_id: active.fileId, session_id: active.sessionId,
+      last_progress_at: new Date(active.lastProgressAt).toISOString(),
+      timeout_ms: this.transferNoProgressTimeoutMs,
+    }, 'warn');
+    const retry = await this.#recoverTransfer(active, errorCode, true);
+    // A relay restart on the same WebSocket can race with file frames already
+    // queued for the previous request. Close deliberately so the reconnect
+    // starts with an empty file lane, then resume from the relay offset.
+    await this.#finishActiveTransfer(errorCode, !retry);
+    if (retry) {
+      this.debug('device relay transfer stalled; reconnecting before resume', {
+        device_id: this.deviceId, connection_epoch: this.connectionEpoch,
+        file_id: active.fileId, session_id: active.sessionId, offset: active.offset,
+      }, 'warn');
+      this.socket.close(1012, 'relay no progress; reconnecting');
+    }
+  }
+
+  async #finishActiveTransfer(outcome: string, restartLanes = true): Promise<void> {
     if (this.#busyRetryTimer) { clearTimeout(this.#busyRetryTimer); this.#busyRetryTimer = null; }
     const completed = this.#activeTransfer;
     if (this.#transferTimer) { clearTimeout(this.#transferTimer); this.#transferTimer = null; }
+    if (this.#transferProgressTimer) { clearTimeout(this.#transferProgressTimer); this.#transferProgressTimer = null; }
     const finishedAt = Date.now();
     this.#activeTransfer = null;
     this.#lastTransferFinishedAt = finishedAt;
@@ -1168,10 +1318,12 @@ class DeviceActor {
       link_hint: linkHint,
       queue_depth: this.#transferQueue.length,
     }, 'info');
-    this.#startNextStatusQuery();
-    this.#startNextInventory();
-    await this.#startNextControl();
-    await this.#startNextTransfer();
+    if (restartLanes) {
+      this.#startNextStatusQuery();
+      this.#startNextInventory();
+      await this.#startNextControl();
+      await this.#startNextTransfer();
+    }
   }
 
   #armTransferTimeout(active: ActiveTransfer): void {
@@ -1210,6 +1362,7 @@ class DeviceActor {
     const active = this.#activeTransfer;
     if (!active) return;
     if (this.#transferTimer) { clearTimeout(this.#transferTimer); this.#transferTimer = null; }
+    if (this.#transferProgressTimer) { clearTimeout(this.#transferProgressTimer); this.#transferProgressTimer = null; }
     if (this.#busyRetryTimer) { clearTimeout(this.#busyRetryTimer); this.#busyRetryTimer = null; }
     await this.#recoverTransfer(active, 'DEVICE_TRANSFER_CONNECTION_CLOSED', true);
     this.#activeTransfer = null;
@@ -1366,7 +1519,7 @@ export class DeviceGateway {
     if (!epoch) { rawToken.fill(0); throw new Error('DEVICE_NOT_FOUND'); }
     const previous = this.#actors.get(deviceId); previous?.supersede();
     const interrupted = await this.db.get<{ active: number }>(
-      "SELECT 1 AS active FROM recording_files WHERE device_id=? AND (status='syncing' OR (status='pending' AND error_code IN ('DEVICE_TRANSFER_CONNECTION_CLOSED','DEVICE_TRANSFER_PROCESS_RESTARTED') AND updated_at>?)) LIMIT 1",
+      "SELECT 1 AS active FROM recording_files WHERE device_id=? AND (status='syncing' OR (status='pending' AND error_code IN ('DEVICE_TRANSFER_CONNECTION_CLOSED','DEVICE_TRANSFER_PROCESS_RESTARTED','DEVICE_TRANSFER_RELAY_NO_PROGRESS') AND updated_at>?)) LIMIT 1",
       [deviceId, new Date(Date.now() - 2 * 60_000).toISOString()],
     );
     const resumeTransferNotBefore = Number(interrupted?.active) === 1
@@ -1374,7 +1527,7 @@ export class DeviceGateway {
       : 0;
     if (resumeTransferNotBefore > 0) this.debug('device transfer resume grace armed', { device_id: deviceId, connection_epoch: epoch.connection_epoch, resume_in_ms: resumeTransferNotBefore - Date.now() }, 'info');
     if (!previous) await this.#recoverOrphanedTransfers(deviceId);
-    const actor = new DeviceActor(deviceId, epoch.connection_epoch, socket, this.core, this.db, this.emitEvent, this.planUpload, this.completeUpload, this.appendRelay, this.recordTransferProgress, this.maxFileBytes, this.debug, this.#notify, deviceHttpBaseUrl, this.timings.inventoryTimeoutMs ?? inventoryTimeoutDefaultMs, this.timings.statusQueryTimeoutMs ?? statusQueryTimeoutDefaultMs, this.timings.transferTimeoutMs, this.timings.livenessTimeoutMs ?? deviceLivenessTimeoutDefaultMs, this.timings.transferPriorityGraceMs ?? transferPriorityGraceDefaultMs, this.timings.transferBusyRetryMs ?? transferBusyRetryDefaultMs, resumeTransferNotBefore, rawToken);
+    const actor = new DeviceActor(deviceId, epoch.connection_epoch, socket, this.core, this.db, this.emitEvent, this.planUpload, this.completeUpload, this.appendRelay, this.recordTransferProgress, this.maxFileBytes, this.debug, this.#notify, deviceHttpBaseUrl, this.timings.inventoryTimeoutMs ?? inventoryTimeoutDefaultMs, this.timings.statusQueryTimeoutMs ?? statusQueryTimeoutDefaultMs, this.timings.transferTimeoutMs, this.timings.transferRelayNoProgressMs ?? transferRelayNoProgressDefaultMs, this.timings.livenessTimeoutMs ?? deviceLivenessTimeoutDefaultMs, this.timings.transferPriorityGraceMs ?? transferPriorityGraceDefaultMs, this.timings.transferBusyRetryMs ?? transferBusyRetryDefaultMs, resumeTransferNotBefore, rawToken);
     this.#actors.set(deviceId, actor);
     socket.on('message', (data) => actor.enqueue(data));
     socket.on('close', () => {
@@ -1474,6 +1627,20 @@ export class DeviceGateway {
   }
 
   hasActiveTransfer(deviceId: string): boolean { return this.#actors.get(deviceId)?.hasActiveTransfer() ?? false; }
+
+  async setRecordingSelection(deviceId: string, fileIds: readonly string[] | null, ownershipEpoch: number): Promise<RecordingSelectionResult> {
+    return this.#actors.get(deviceId)?.setRecordingSelection(fileIds, ownershipEpoch) ?? 'offline';
+  }
+
+  async setAutomaticRecordingSync(deviceId: string, enabled: boolean, ownershipEpoch: number): Promise<RecordingSelectionResult> {
+    const selection = enabled ? null : [];
+    const result = await this.setRecordingSelection(deviceId, selection, ownershipEpoch);
+    if (result !== 'offline') return result;
+    // If the device binds while saving this preference, the offline guard
+    // prevents the write from racing the newly connected transfer lane.
+    const saved = await persistRecordingSelection(this.db, deviceId, ownershipEpoch, null, selection);
+    return saved === 'changed' ? 'changed' : 'queued';
+  }
 
   replace(deviceId: string): void {
     const actor = this.#actors.get(deviceId); actor?.supersede(); this.#actors.delete(deviceId);

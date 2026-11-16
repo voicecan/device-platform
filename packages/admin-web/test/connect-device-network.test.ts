@@ -118,7 +118,7 @@ test('an unmatched Wi-Fi reply is settled by the authoritative online check', as
   await connectDeviceNetwork({
     ...input,
     session: { ...input.session, configureWifi: async () => { calls.push('wifi'); throw new Error('RESPONSE_MISMATCH'); } },
-    confirmOnline: async () => true,
+    confirmOnline: async (check) => { assert.equal(check, 'reconnected'); return true; },
     onStage: (stage) => stages.push(stage),
     onComplete: () => { completed = true; },
   });
@@ -126,7 +126,7 @@ test('an unmatched Wi-Fi reply is settled by the authoritative online check', as
   // depend on the BLE status read that races the same switch.
   assert.deepEqual(calls, ['wifi', 'clear-password']);
   assert.equal(completed, true);
-  assert.deepEqual(stages, ['configure_wifi', 'wait_server', 'wifi_connected', 'server_connected']);
+  assert.deepEqual(stages, ['configure_wifi', 'wait_wifi', 'wifi_connected', 'server_connected']);
 });
 
 test('an unmatched Wi-Fi reply still fails when the device is not connected', async () => {
@@ -134,24 +134,62 @@ test('an unmatched Wi-Fi reply still fails when the device is not connected', as
   await assert.rejects(connectDeviceNetwork({
     ...input,
     session: { ...input.session, configureWifi: async () => { calls.push('wifi'); throw new Error('RESPONSE_MISMATCH'); } },
-  }), /RESPONSE_MISMATCH/);
-  assert.deepEqual(calls, ['wifi', 'read', 'read', 'read', 'read', 'read', 'read', 'read', 'read', 'read', 'report']);
+  }), /DEVICE_WIFI_NOT_CONNECTED/);
+  assert.equal(calls.filter((value) => value === 'read').length, 15);
+  assert.equal(calls.at(-1), 'report');
   assert.equal(calls.includes('server'), false);
   assert.equal(calls.includes('clear-password'), false);
 });
 
 test('an unmatched Wi-Fi reply waits for the device to finish associating', async () => {
   const { input, calls } = fixture([false, false, false, true]);
-  // The first eight online checks cover the recovery window and fail; the
-  // device read then catches the completed association, and the final online
-  // check settles the server step.
-  let onlineChecks = 0;
+  // The BLE read catches association before the device reconnects.
   await connectDeviceNetwork({
     ...input,
     session: { ...input.session, configureWifi: async () => { calls.push('wifi'); throw new Error('RESPONSE_MISMATCH'); } },
-    confirmOnline: async () => ++onlineChecks > 8,
+    confirmOnline: async () => calls.includes('server'),
   });
   assert.deepEqual(calls, ['wifi', 'read', 'read', 'read', 'read', 'report', 'clear-password', 'server']);
+});
+
+test('Wi-Fi verification recovers when the write and the first status read both get unmatched replies', async () => {
+  const { input, calls } = fixture([true]);
+  const stages: string[] = [];
+  let reads = 0;
+  await connectDeviceNetwork({
+    ...input,
+    session: {
+      ...input.session,
+      configureWifi: async () => { calls.push('wifi'); throw new Error('RESPONSE_MISMATCH'); },
+      refresh: async () => {
+        if (++reads === 1) { calls.push('read-mismatch'); throw new Error('RESPONSE_MISMATCH'); }
+        return input.session.refresh();
+      },
+    },
+    confirmOnline: async () => calls.includes('server'),
+    onStage: (stage) => stages.push(stage),
+  });
+  assert.deepEqual(calls, ['wifi', 'read-mismatch', 'read', 'report', 'clear-password', 'server']);
+  assert.ok(stages.indexOf('wait_server') > stages.indexOf('configure_server'));
+});
+
+test('persistent Bluetooth reply mismatches stop at Wi-Fi verification without writing the server', async () => {
+  const { input, calls } = fixture([false]);
+  const stages: string[] = [];
+  let reads = 0;
+  await assert.rejects(connectDeviceNetwork({
+    ...input,
+    session: {
+      ...input.session,
+      configureWifi: async () => { calls.push('wifi'); throw new Error('RESPONSE_MISMATCH'); },
+      refresh: async () => { reads += 1; throw new Error('RESPONSE_MISMATCH'); },
+    },
+    confirmOnline: async () => false,
+    onStage: (stage) => stages.push(stage),
+  }), /RESPONSE_MISMATCH/);
+  assert.ok(reads > 1);
+  assert.equal(stages.at(-1), 'wait_wifi');
+  assert.deepEqual(calls, ['wifi']);
 });
 
 test('an unmatched server reply is settled by the authoritative online check', async () => {

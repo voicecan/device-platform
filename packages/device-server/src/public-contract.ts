@@ -42,7 +42,7 @@ export function reviewedRecordingMedia(device: Row, attribute?: number): Recordi
 
 export function recordingMedia(row: Row): RecordingMediaDescriptor {
   const explicitContainer = nullableString(row.media_container);
-  if (!explicitContainer && Number(row.attribute) === 0) return LC3_MEDIA;
+  if (!explicitContainer && Number(row.attribute) === 0) return { ...LC3_MEDIA, duration_ms: positiveInteger(row.duration_ms) };
   return {
     schema_version: 'recording.media.v1',
     container: explicitContainer,

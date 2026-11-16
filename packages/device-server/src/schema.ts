@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 22;
+export const SCHEMA_VERSION = 24;
 
 export const schemaSql = `
 PRAGMA journal_mode = WAL;
@@ -305,6 +305,12 @@ CREATE TABLE IF NOT EXISTS binding_intents (
 CREATE INDEX IF NOT EXISTS binding_intents_status_idx ON binding_intents(status,expires_at);
 CREATE INDEX IF NOT EXISTS binding_intents_provisioning_idx ON binding_intents(provisioning_session_id);
 
+CREATE TABLE IF NOT EXISTS binding_history_archives (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  binding_intent_id TEXT NOT NULL REFERENCES binding_intents(id) ON DELETE CASCADE,
+  PRIMARY KEY (user_id, binding_intent_id)
+);
+
 -- Native execution is a separate authorization boundary, never a browser Cookie substitute.
 CREATE TABLE IF NOT EXISTS binding_executors (
   binding_intent_id TEXT PRIMARY KEY REFERENCES binding_intents(id),
@@ -363,6 +369,7 @@ CREATE TABLE IF NOT EXISTS devices (
   capability_version TEXT,
   capability_changed_at TEXT,
   sync_round_total INTEGER NOT NULL DEFAULT 0,
+  recording_sync_selection TEXT,
   sync_round_completed INTEGER NOT NULL DEFAULT 0,
   sync_round_started_at TEXT,
   initial_scan_completed_at TEXT,

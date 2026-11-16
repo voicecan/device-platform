@@ -10,8 +10,8 @@ function derivePassword(password: string, salt: Buffer): Promise<Buffer> {
   });
 }
 
-export async function hashPassword(password: string): Promise<string> {
-  if (password.length < 12 || password.length > 256) throw new Error('PASSWORD_POLICY_FAILED');
+export async function hashPassword(password: string, { minimumLength = 12 } = {}): Promise<string> {
+  if (password.length < minimumLength || password.length > 256) throw new Error('PASSWORD_POLICY_FAILED');
   const salt = randomBytes(16);
   const hash = await derivePassword(password, salt);
   return `argon2id$v=1$m=${ARGON_PARAMETERS.memory},t=${ARGON_PARAMETERS.passes},p=${ARGON_PARAMETERS.parallelism}$${salt.toString('base64url')}$${hash.toString('base64url')}`;

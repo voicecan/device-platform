@@ -29,6 +29,30 @@ Each demo requires a distinct least-privilege Group API Token and Webhook secret
 
 The demos intentionally stop at local durable outputs. Publishing to Slack, Teams, Feishu, WeCom, or another provider remains a separate adapter with provider sandbox credentials, rate-limit behavior, content-size policy, and contract tests. Do not claim a provider integration from the local file targets.
 
+## Optional recording analysis and WhatsApp delivery
+
+To preview and send one recording from AI Connections, build the repository and start the independent web runner with `node examples/meeting-assistant/dist/automation-web.js ./data`. Pass the same data directory used by Device Platform. The runner listens on an owner-only Unix socket. Open AI Connections and choose **Preview one recording**. Enter the OpenAI Key and models in the form. After a summary appears, expand **Send to WhatsApp**, enter the delivery settings and confirm the recipient. The page holds credentials for its current session and preview results expire after 30 minutes.
+
+The AI Connections page exports a workflow draft with a device group, optional device, analysis format, language, and WhatsApp recipient. Run it with the standalone meeting-assistant workflow. Keep API keys and tokens in an owner-only environment file on the runner. The draft contains a recipient phone number and should be kept private.
+
+Build the repository. In **Custom links**, create a dedicated application for the selected group with REST access and permissions for device and recording metadata and temporary recording downloads. The runner uses an application token. If you want automatic processing, enable the application's Webhook channel and create a signed endpoint for **file.synced** that reaches the runner's **/events** path. Configure a reachable HTTPS proxy for remote use. Supply the endpoint signing secret to the runner.
+
+Copy the relevant variables from **examples/meeting-assistant/.env.example** into your private environment file. Configure the platform address, application token, OpenAI key, and a summary model that supports structured output. For WhatsApp, configure a Business Platform access token, Graph API version, sender phone-number ID, and an approved template with one positional body text parameter. Use the configured template's language code.
+
+Run these commands from the repository root. Set **draft.json** to the exported draft's path and substitute the selected recording ID.
+
+~~~sh
+node --env-file=/path/to/private.env examples/meeting-assistant/dist/automation.js preview draft.json recording-id
+node --env-file=/path/to/private.env examples/meeting-assistant/dist/automation.js send draft.json recording-id
+node --env-file=/path/to/private.env examples/meeting-assistant/dist/automation.js serve draft.json
+~~~
+
+**preview** uploads the selected recording to the configured OpenAI transcription service and prints the resulting summary. LC3 recordings are decoded into one-minute WAV parts with offsets. Compatible WAV files are sent as a single bounded request. **send** submits the saved summary to the recipient. **serve** accepts new signed synchronization events while it is running and processes them serially. Preview mode waits for **send**. Automatic mode submits eligible new results as soon as processing succeeds. Stop the runner to pause new work.
+
+Use **list** to inspect execution states and **show** with a recording ID to read the authorized result. The runner persists accepted jobs across restarts, holds interrupted external calls for inspection, and skips duplicate requests. A WhatsApp message ID confirms that the provider accepted the request. A send with an unknown result is held for manual reconciliation. Use **--retry-rejected** with **send** to retry a known rejection, or **--retry-analysis** with **preview** to retry a recorded analysis failure. No recorded speech is sent to the chat service. Short summaries and provider message IDs stay in the runner's private data directory.
+
+[OpenAI file transcription](https://developers.openai.com/api/docs/guides/speech-to-text) · [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) · [WhatsApp template messages](https://www.postman.com/meta/whatsapp-business-platform/request/o65u5m5/send-message-template-text)
+
 ## Verification
 
 Run `npm test`. The suite verifies partial failure, retry-only-failed behavior, concurrent duplicate coalescing, event-ID collision rejection, and each demo's output. Use fixture events before enabling a real Webhook, then inspect the connector ledger and the Device Server delivery record together.

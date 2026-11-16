@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
@@ -15,7 +15,7 @@ test('automatic recovery copy restores administrator and device access and retai
   try {
     const config = await loadConfig({ ...settings, VOICECAN_DATA_DIR: join(root, 'original') });
     migrate(config); app = await buildServer(config);
-    const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { setup_token: (await readFile(join(config.dataDir, 'setup-token'), 'utf8')).trim(), username: 'recovery-admin', password: 'test recovery password phrase' } });
+    const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { username: 'recovery-admin', password: 'test recovery password phrase' } });
     assert.equal(setup.statusCode, 201);
     const login = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'recovery-admin', password: 'test recovery password phrase' } });
     const headers = { cookie: String(login.headers['set-cookie']).split(';')[0]!, 'x-csrf-token': login.json().data.csrf_token as string };

@@ -6,6 +6,7 @@ Object.defineProperty(globalThis, 'React', { configurable: true, value: React })
 import { renderToStaticMarkup } from 'react-dom/server';
 Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: { getItem: () => null, setItem: () => {}, removeItem: () => {} } });
 const { DeviceConnectionWizard } = await import('../src/device-connection-wizard.js');
+const { ResultPanel } = await import('../src/ui.js');
 import { needsDeviceSetup } from '../src/device-connection-state.js';
 import { translate } from '../src/i18n.js';
 const t = (key: string) => translate('zh-CN', key);
@@ -33,6 +34,24 @@ test('Wi-Fi errors remain on step two with fields intact; Bluetooth loss offers 
   assert.match(html, /重新连接蓝牙/);
   assert.match(html, /蓝牙连接已断开/);
   assert.match(html, /<details class="device-setup-advanced">/);
+});
+
+test('an already-bound Bluetooth connection failure shows reconnection advice, not a new binding step', () => {
+  const html = renderToStaticMarkup(createElement(DeviceConnectionWizard, {
+    t, name: 'Test device', networkStep: false, bluetooth: false, busy: false,
+    ssid: '', password: '', encryption: 'wpa2',
+    onSsid() {}, onPassword() {}, onEncryption() {}, onBluetooth() {}, onConnect() {},
+    events: [{ stage: 'reconnect', state: 'failed', code: 'GATT_CONNECTION_FAILED', at: 0 }],
+    error: '', disconnectNotice: '', advanced: null, devicePicker: null,
+  }));
+  assert.match(html, /设备已经绑定，服务器绑定状态未改变/);
+  assert.match(html, /忽略此设备.*浏览器重新发起连接/);
+  assert.doesNotMatch(html, /进入绑定模式|重新绑定设备/);
+  const bindingError = renderToStaticMarkup(createElement(ResultPanel, {
+    t, result: undefined, error: '无法建立蓝牙连接。', loading: false, errorTitle: 'Device connection did not complete',
+  }));
+  assert.match(bindingError, /设备连接未完成/);
+  assert.doesNotMatch(bindingError, /操作未能完成/);
 });
 
 test('server timeout identifies Wi-Fi success separately and explains reachability instead of matching SSIDs', () => {

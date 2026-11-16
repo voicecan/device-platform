@@ -97,8 +97,10 @@ type BluetoothDeviceLike = BluetoothDeviceHandle;
 type BluetoothApi = { requestDevice(options: { filters: Array<{ services: BluetoothUuid[] }>; optionalServices: BluetoothUuid[] }): Promise<BluetoothDeviceLike>; getDevices?(): Promise<BluetoothDeviceLike[]> };
 type GattInitializationPhase = 'connecting' | 'stabilizing_connection' | 'discovering_service' | 'discovering_characteristics' | 'starting_notifications' | 'ready';
 
-const stalePairingMessage = 'The device may have been unbound or re-bound, but this computer still holds the old Bluetooth pairing key. Open your computer Bluetooth settings, remove or forget the device, pair it again, then retry. Keep the device awake and in binding mode. If pairing still fails, long-press the device button for 8 seconds to restart the device.';
-const serviceDiscoveryDisconnectedMessage = 'The Bluetooth connection ended while discovering the Voicecan service. If the device was recently unbound or re-bound, remove or forget it in your computer Bluetooth settings and pair it again. Keep the device awake and in binding mode, close other apps using it, then retry. If pairing still fails, long-press the device button for 8 seconds to restart the device.';
+const browserBluetoothRetry = 'On some computers, such as Macs, you may need to disconnect a previously paired device and forget it in system Bluetooth settings. Then return to this page and use the connect button to try again in the browser.';
+const gattConnectionFailedMessage = `Bluetooth connection could not be established. Keep the device awake and nearby, check that Bluetooth is on, and retry. If another app is connected to it, disconnect that app first. ${browserBluetoothRetry}`;
+const stalePairingMessage = `Bluetooth pairing or access was rejected. ${browserBluetoothRetry} This does not change its server binding.`;
+const serviceDiscoveryDisconnectedMessage = 'The Bluetooth connection ended while discovering the Voicecan service. Keep the device awake and nearby, close other apps connected to it, then retry.';
 
 function bluetoothErrorMessage(message: string, cause: unknown): string {
   let detail: string;
@@ -180,8 +182,28 @@ function bluetoothErrorDetails(error: unknown): Readonly<Record<string, unknown>
   return cause ? { error_name: cause.name, error_message: cause.message } : { error: String(error) };
 }
 
+function concatBytes(first: Uint8Array, second: Uint8Array): Uint8Array {
+  const joined = new Uint8Array(first.byteLength + second.byteLength);
+  joined.set(first); joined.set(second, first.byteLength);
+  return joined;
+}
+
+const discardedReplyLimit = 3;
+/** The reviewed runtime reports a reply it cannot attribute to the command in flight. */
+function unattributedReply(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /RESPONSE_MISMATCH|RESPONSE_INCOMPLETE|UNEXPECTED_FRAME/i.test(message);
+}
+
+type PendingExchange = {
+  exchangeId: number; notificationCount: number; frames: Uint8Array[]; current: Uint8Array; discarded: number;
+  consume(frame: Uint8Array): Promise<ProtocolInteraction>;
+  resolve(frames: Uint8Array[]): void; reject(error: Error): void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
 class WebBluetoothTransport implements ProtocolTransport {
-  #pending: { exchangeId: number; notificationCount: number; frames: Uint8Array[]; current: Uint8Array; consume(frame: Uint8Array): Promise<ProtocolInteraction>; resolve(frames: Uint8Array[]): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> } | null = null;
+  #pending: PendingExchange | null = null;
   #nextExchangeId = 0;
   #closed = false;
   #receiveTail: Promise<void> = Promise.resolve();
@@ -214,22 +236,34 @@ class WebBluetoothTransport implements ProtocolTransport {
     });
     if (!pending) return;
     try {
-      const frame = new Uint8Array(pending.current.byteLength + chunk.byteLength); frame.set(pending.current); frame.set(chunk, pending.current.byteLength); pending.current = frame;
-      const interaction = await pending.consume(frame);
-      if (this.#pending !== pending) return;
-      pending.frames.push(frame); pending.current = new Uint8Array();
-      clearTimeout(pending.timer); pending.timer = setTimeout(() => this.#fail(new DeviceSdkError('COMMAND_TIMEOUT', 'Bluetooth command timed out')), this.timeoutMs);
-      if (interaction.response) { deviceDebug('BLE TX interactive frame', { exchange_id: pending.exchangeId, bytes: interaction.response.byteLength }); await this.write(interaction.response); }
-      deviceDebug('BLE RX protocol frame accepted', { exchange_id: pending.exchangeId, response_frame_index: pending.frames.length, bytes: frame.byteLength, response_complete: interaction.complete });
-      if (interaction.complete) { this.#pending = null; clearTimeout(pending.timer); deviceDebug('BLE response completed', { exchange_id: pending.exchangeId, frames: pending.frames.length, notifications: pending.notificationCount, bytes: pending.frames.reduce((total, item) => total + item.byteLength, 0) }); pending.resolve(pending.frames); }
+      pending.current = concatBytes(pending.current, chunk);
+      await this.#consumeFrame(pending, pending.current);
+      if (this.#pending === pending) pending.current = new Uint8Array();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (/InvalidLength|TRUNCATED|TOO_SHORT|unexpected end/i.test(message)) {
         deviceDebug('BLE RX frame fragment buffered', { exchange_id: pending.exchangeId, notifications: pending.notificationCount, buffered_bytes: pending.current.byteLength });
         return;
       }
+      // The device shares the link between command replies and its own notifications.
+      // A reply the runtime cannot attribute to this command must not fail the command.
+      if (pending.discarded < discardedReplyLimit && unattributedReply(error)) {
+        pending.discarded += 1;
+        pending.current = new Uint8Array();
+        deviceDebug('BLE RX frame discarded', { exchange_id: pending.exchangeId, discarded: pending.discarded, reason: message });
+        return;
+      }
       this.#fail(error instanceof Error ? error : new Error(message));
     }
+  }
+  async #consumeFrame(pending: PendingExchange, frame: Uint8Array): Promise<void> {
+    const interaction = await pending.consume(frame);
+    if (this.#pending !== pending) return;
+    pending.frames.push(frame);
+    clearTimeout(pending.timer); pending.timer = setTimeout(() => this.#fail(new DeviceSdkError('COMMAND_TIMEOUT', 'Bluetooth command timed out')), this.timeoutMs);
+    if (interaction.response) { deviceDebug('BLE TX interactive frame', { exchange_id: pending.exchangeId, bytes: interaction.response.byteLength }); await this.write(interaction.response); }
+    deviceDebug('BLE RX protocol frame accepted', { exchange_id: pending.exchangeId, response_frame_index: pending.frames.length, bytes: frame.byteLength, response_complete: interaction.complete });
+    if (interaction.complete) { this.#pending = null; clearTimeout(pending.timer); deviceDebug('BLE response completed', { exchange_id: pending.exchangeId, frames: pending.frames.length, notifications: pending.notificationCount, bytes: pending.frames.reduce((total, item) => total + item.byteLength, 0) }); pending.resolve(pending.frames); }
   }
   #fail(error: Error): void { if (!this.#pending) return; const pending = this.#pending; this.#pending = null; clearTimeout(pending.timer); deviceDebug('BLE exchange failed', { exchange_id: pending.exchangeId, received_frames: pending.frames.length, received_notifications: pending.notificationCount, buffered_bytes: pending.current.byteLength, ...bluetoothErrorDetails(error) }); pending.reject(error); }
   async collect(request: Uint8Array, complete: (response: Uint8Array) => boolean, signal?: AbortSignal): Promise<Uint8Array[]> {
@@ -256,7 +290,7 @@ class WebBluetoothTransport implements ProtocolTransport {
     const onAbort = () => { if (this.#pending?.exchangeId === exchangeId) this.#fail(new DeviceSdkError('COMMAND_ABORTED', 'Bluetooth command was aborted')); };
     const result = new Promise<Uint8Array[]>((resolve, reject) => {
       const timer = setTimeout(() => this.#fail(new DeviceSdkError('COMMAND_TIMEOUT', 'Bluetooth command timed out')), this.timeoutMs);
-      this.#pending = { exchangeId, notificationCount: 0, frames: [], current: new Uint8Array(), consume: async (response) => consume(response), resolve, reject, timer };
+      this.#pending = { exchangeId, notificationCount: 0, frames: [], current: new Uint8Array(), discarded: 0, consume: async (response) => consume(response), resolve, reject, timer };
       signal?.addEventListener('abort', onAbort, { once: true });
     });
     try {
@@ -330,7 +364,7 @@ export class WebBluetoothTransportFactory implements DeviceTransportFactory {
         throw error;
       }
     }
-    throw new DeviceSdkError('GATT_CONNECTION_FAILED', 'Bluetooth reconnection failed after retrying.');
+    throw new DeviceSdkError('GATT_CONNECTION_FAILED', gattConnectionFailedMessage);
   }
 
   async #requestDevice(onStateChange?: (state: DeviceSelectionState) => void): Promise<DeviceTransport> {
@@ -369,7 +403,7 @@ export class WebBluetoothTransportFactory implements DeviceTransportFactory {
         throw error;
       }
     }
-    throw new DeviceSdkError('GATT_CONNECTION_FAILED', 'Bluetooth connection failed after retrying.');
+    throw new DeviceSdkError('GATT_CONNECTION_FAILED', gattConnectionFailedMessage);
   }
   async #initializeGatt(device: BluetoothDeviceLike, onStateChange?: (state: DeviceSelectionState) => void): Promise<DeviceTransport> {
     const startedAt = Date.now();
@@ -386,7 +420,7 @@ export class WebBluetoothTransportFactory implements DeviceTransportFactory {
       try { server = await device.gatt?.connect(); } catch (cause) {
         deviceDebug('GATT connect call failed', { elapsed_ms: Date.now() - startedAt, stale_pairing: staleBluetoothPairing(cause), ...bluetoothErrorDetails(cause) });
         if (staleBluetoothPairing(cause)) throw new DeviceSdkError('BLUETOOTH_PAIRING_STALE', stalePairingMessage, { cause });
-        throw new DeviceSdkError('GATT_CONNECTION_FAILED', bluetoothErrorMessage('Bluetooth connection failed. Keep the device nearby and in binding mode, then try again.', cause), { cause });
+        throw new DeviceSdkError('GATT_CONNECTION_FAILED', bluetoothErrorMessage(gattConnectionFailedMessage, cause), { cause });
       }
       if (!server) throw new DeviceSdkError('GATT_UNAVAILABLE', 'Selected device has no GATT server');
       deviceDebug('GATT connected', { elapsed_ms: Date.now() - startedAt, server_connected: server.connected ?? 'unknown', device_connected: device.gatt?.connected ?? 'unknown' });
@@ -425,8 +459,9 @@ export class WebBluetoothTransportFactory implements DeviceTransportFactory {
         const disconnected = disconnectedDuringInitialization || gattServerDisconnected(server) || connectionDropped(cause);
         deviceDebug('Voicecan GATT characteristic discovery failed', { disconnected, stale_pairing: staleBluetoothPairing(cause), elapsed_ms: Date.now() - startedAt, server_connected: server.connected ?? 'unknown', ...bluetoothErrorDetails(cause) });
         if (staleBluetoothPairing(cause)) throw new DeviceSdkError('BLUETOOTH_PAIRING_STALE', stalePairingMessage, { cause });
-        if (disconnected) throw new DeviceSdkError('GATT_DISCONNECTED_DURING_CHARACTERISTIC_DISCOVERY', bluetoothErrorMessage('The Bluetooth connection ended while reading Voicecan service details. Keep the device awake and retry the binding flow.', cause), { cause });
-        throw new DeviceSdkError('GATT_CHARACTERISTIC_UNAVAILABLE', bluetoothErrorMessage('The selected device does not expose the required Voicecan BLE characteristics. Confirm the firmware version and try again.', cause), { cause });
+        if (disconnected) throw new DeviceSdkError('GATT_DISCONNECTED_DURING_CHARACTERISTIC_DISCOVERY', bluetoothErrorMessage('The Bluetooth connection ended while reading Voicecan service details. Keep the device awake and nearby, then reconnect.', cause), { cause });
+        if (underlyingBluetoothError(cause)?.name === 'NotFoundError') throw new DeviceSdkError('GATT_CHARACTERISTIC_UNAVAILABLE', bluetoothErrorMessage('The selected device does not expose the required Voicecan BLE characteristics. Confirm the firmware version and try again.', cause), { cause });
+        throw new DeviceSdkError('GATT_CHARACTERISTIC_DISCOVERY_FAILED', bluetoothErrorMessage('The browser could not read the Voicecan BLE characteristics. Reconnect the device and try again.', cause), { cause });
       }
       deviceDebug('Voicecan GATT characteristics discovered', { write_uuid: String(this.options.writeCharacteristicUuid), notify_uuid: String(this.options.notifyCharacteristicUuid), elapsed_ms: Date.now() - startedAt });
 
@@ -437,15 +472,15 @@ export class WebBluetoothTransportFactory implements DeviceTransportFactory {
       try {
         await Promise.race([
           reader.startNotifications(),
-          new Promise<never>((_resolve, reject) => { notificationTimer = globalThis.setTimeout(() => reject(new DeviceSdkError('GATT_NOTIFICATION_SETUP_TIMEOUT', 'The device did not confirm BLE notifications in time. Keep it awake and in binding mode, then retry.')), notificationSetupTimeoutMs); }),
+          new Promise<never>((_resolve, reject) => { notificationTimer = globalThis.setTimeout(() => reject(new DeviceSdkError('GATT_NOTIFICATION_SETUP_TIMEOUT', 'The device did not confirm Bluetooth notifications in time. Keep it awake and nearby, then retry.')), notificationSetupTimeoutMs); }),
         ]);
       } catch (cause) {
         const disconnected = disconnectedDuringInitialization || gattServerDisconnected(server) || connectionDropped(cause);
         deviceDebug('BLE notification setup failed', { disconnected, timed_out: cause instanceof DeviceSdkError && cause.code === 'GATT_NOTIFICATION_SETUP_TIMEOUT', elapsed_ms: Date.now() - startedAt, server_connected: server.connected ?? 'unknown', ...bluetoothErrorDetails(cause) });
         if (cause instanceof DeviceSdkError && cause.code === 'GATT_NOTIFICATION_SETUP_TIMEOUT') throw cause;
         if (staleBluetoothPairing(cause)) throw new DeviceSdkError('BLUETOOTH_PAIRING_STALE', stalePairingMessage, { cause });
-        if (disconnected) throw new DeviceSdkError('GATT_DISCONNECTED_DURING_NOTIFICATION_SETUP', bluetoothErrorMessage('The Bluetooth connection ended while enabling device notifications. Keep the device nearby and retry the binding flow.', cause), { cause });
-        throw new DeviceSdkError('GATT_NOTIFICATIONS_FAILED', bluetoothErrorMessage('Bluetooth notifications could not be enabled on the selected device.', cause), { cause });
+        if (disconnected) throw new DeviceSdkError('GATT_DISCONNECTED_DURING_NOTIFICATION_SETUP', bluetoothErrorMessage('The Bluetooth connection ended while enabling device notifications. Keep the device awake and nearby, then reconnect.', cause), { cause });
+        throw new DeviceSdkError('GATT_NOTIFICATIONS_FAILED', bluetoothErrorMessage('Bluetooth notifications could not be enabled on the selected device. Reconnect and retry; if this persists, check browser and device firmware compatibility.', cause), { cause });
       } finally {
         if (notificationTimer !== undefined) globalThis.clearTimeout(notificationTimer);
       }
@@ -614,7 +649,7 @@ class SelectedDevice {
     throw new DeviceSdkError(failureCode, provisioningFailureMessage(failedAt, cause), { cause });
   }
 
-  async transferOut(input: { transferToken: string; broker: TransferOutBroker; signal?: AbortSignal }): Promise<{ deviceId: string; recordingsErased: false }> {
+  async transferOut(input: { transferToken: string; broker: TransferOutBroker; eraseUserData?: boolean; signal?: AbortSignal }): Promise<{ deviceId: string; recordingsErased: boolean }> {
     let claim: Awaited<ReturnType<TransferOutBroker['claim']>> | undefined; let rawToken: Uint8Array | undefined;
     try {
       this.owner.setState('inspecting'); this.#session = await this.owner.protocol.createSession(this.transport); this.#info = await this.#session.getInfo(input.signal); this.owner.publishDeviceInfo(this.#info);
@@ -625,9 +660,10 @@ class SelectedDevice {
       const plaintext = await globalThis.crypto.subtle.decrypt({ name: 'RSA-OAEP' }, keys.privateKey, decodeBase64(claim.sealedDeviceToken)); rawToken = new Uint8Array(plaintext);
       if (rawToken.byteLength !== 32) throw new DeviceSdkError('TRANSFER_TOKEN_ENVELOPE_INVALID', 'The transfer credential has an invalid length');
       this.owner.setState('handshaking'); await this.#session.authenticate(rawToken, input.signal);
-      this.owner.setState('releasing'); await this.#session.unbind(false, input.signal);
+      const eraseUserData = input.eraseUserData === true;
+      this.owner.setState('releasing'); await this.#session.unbind(eraseUserData, input.signal);
       await input.broker.complete({ transferSessionId: claim.transferSessionId, continuationToken: claim.continuationToken, serialNumber: this.#info.serialNumber, result: 'ack' });
-      this.owner.setState('released'); return { deviceId: claim.deviceId, recordingsErased: false };
+      this.owner.setState('released'); return { deviceId: claim.deviceId, recordingsErased: eraseUserData };
     } catch (cause) {
       this.owner.setState('failed');
       if (claim && this.#info) await input.broker.complete({ transferSessionId: claim.transferSessionId, continuationToken: claim.continuationToken, serialNumber: this.#info.serialNumber, result: 'failed', failureCode: cause instanceof DeviceSdkError ? cause.code : 'TRANSFER_OUT_CLIENT_FAILED' }).catch(() => undefined);

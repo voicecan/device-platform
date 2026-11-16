@@ -16,5 +16,5 @@
     "@voicecan/device-ui": "0.1.0-preview.0",
     "@voicecan/device-web": "0.1.0-preview.0"
   },
-  "devDependencies": { "vite": "^7.3.1" }
+  "devDependencies": { "vite": "^7.3.8" }
 }

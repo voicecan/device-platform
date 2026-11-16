@@ -1,5 +1,6 @@
 import { createReadStream } from 'node:fs';
-import { open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { relayAutomation } from './automation-bridge.js';
+import { open, readFile, rename, rm, stat } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
 import { constants as cryptoConstants, createHash, createPublicKey, publicEncrypt, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { JsonWebKey as NodeJsonWebKey } from 'node:crypto';
@@ -10,7 +11,7 @@ import websocket from '@fastify/websocket';
 import { API_VERSION, normalizeOpenPlatformPermissions, type AuthUser, type Device, type DeviceControl, type DeviceStatusSnapshot, type RecordingFile } from '@voicecan/contracts';
 import { AccessDeniedError, isGroupViewer, requireGroup, requireGroupAdmin, requireGroupReader, requireScope, requireSystemAdmin, sqlGroupGuard, type AccessContext } from '@voicecan/access-control';
 import { loadNodeGatewayCore, prepareFirmwarePackage } from '@voicecan/device-core/node';
-import { currentDeviceAdvertiseHosts, type ServerConfig } from './config.js';
+import { currentDeviceAdvertiseHosts, detectedAdvertiseHosts, type ServerConfig } from './config.js';
 import { DatabaseActor, type Database, type SqlStatement } from './database.js';
 import { EventDispatcher, validateWebhookUrl } from './events.js';
 import { decodeDeviceToken, decryptSecret, deviceTokenVerifier, encodeDeviceToken, encryptSecret, hashPassword, opaqueToken, tokenHash, verifyPassword } from './security.js';
@@ -21,7 +22,7 @@ import { Reconciler } from './reconcile.js';
 import { Metrics } from './metrics.js';
 import { DeviceGateway, parseDeviceControl } from './gateway.js';
 import { PostgresDatabase } from './postgres.js';
-import { deviceHttpBaseUrl, publicRequestDeviceWsUrl, resolveDeviceWsUrl } from './device-url.js';
+import { deviceBindingAddressIssue, deviceBindingAddressMessages, deviceHttpBaseUrl, publicRequestDeviceWsUrl, resolveDeviceWsUrl } from './device-url.js';
 import { OpenPlatformError, registerOpenPlatformRoutes, resolveOAuthPrincipalPermissions } from './open-platform.js';
 import { registerOAuthMcpRoutes } from './oauth-mcp.js';
 import { registerQuickStudioRoutes } from './studio-quick-connect.js';
@@ -33,6 +34,7 @@ import { NativeHandoffError, registerNativeHandoffRoutes } from './native-handof
 import { RecoveryBackups } from './recovery-backup.js';
 import { createDownloadableBackup } from './backup-download.js';
 import { reportScheduledFailure, type ScheduledTaskReporter } from './scheduled-task.js';
+import { fillMissingRecordingDurations } from './recording-duration.js';
 
 type Row = Record<string, unknown>;
 type StoragePolicyRow = {
@@ -280,35 +282,6 @@ function cursorDecode(raw: unknown, scope: string): { createdAt: string; itemId:
   } catch { throw new HttpError(410, 'CURSOR_EXPIRED', 'Cursor is invalid or belongs to another scope'); }
 }
 
-async function ensureSetupToken(db: Database, config: ServerConfig): Promise<void> {
-  const state = await db.get<{ setup_completed_at: string | null; setup_token_hash: string | null; setup_token_expires_at: string | null }>(
-    'SELECT setup_completed_at, setup_token_hash, setup_token_expires_at FROM server_settings WHERE singleton=1');
-  if (!state) throw new Error('Database is not migrated. Run the migrate command explicitly.');
-  const tokenPath = resolve(config.dataDir, 'setup-token');
-  if (state.setup_completed_at) { await rm(tokenPath, { force: true }); return; }
-  if (db.multiInstance) {
-    const configured = config.bootstrapSetupToken;
-    if (!configured) throw new Error('VOICECAN_SETUP_TOKEN is required while PostgreSQL setup is pending');
-    if (state.setup_token_hash && state.setup_token_expires_at && state.setup_token_expires_at > now()) {
-      if (!constantTimeHexEqual(state.setup_token_hash, tokenHash(configured))) throw new Error('VOICECAN_SETUP_TOKEN does not match the active PostgreSQL setup grant');
-      return;
-    }
-    await db.run('UPDATE server_settings SET setup_token_hash=?,setup_token_expires_at=? WHERE singleton=1 AND setup_completed_at IS NULL AND (setup_token_hash IS NULL OR setup_token_expires_at<=?)', [tokenHash(configured), plus(24 * 60 * 60_000), now()]);
-    const active = await db.get<{ setup_token_hash: string | null }>('SELECT setup_token_hash FROM server_settings WHERE singleton=1 AND setup_completed_at IS NULL');
-    if (!active?.setup_token_hash || !constantTimeHexEqual(active.setup_token_hash, tokenHash(configured))) throw new Error('VOICECAN_SETUP_TOKEN lost a concurrent initialization race');
-    return;
-  }
-  if (state.setup_token_hash && state.setup_token_expires_at && state.setup_token_expires_at > now()) {
-    try {
-      const existing = (await readFile(tokenPath, 'utf8')).trim();
-      if (constantTimeHexEqual(state.setup_token_hash, tokenHash(existing))) return;
-    } catch { /* replace an inaccessible setup grant */ }
-  }
-  const token = opaqueToken();
-  await db.run('UPDATE server_settings SET setup_token_hash=?, setup_token_expires_at=? WHERE singleton=1 AND setup_completed_at IS NULL', [tokenHash(token), plus(30 * 60_000)]);
-  await writeFile(tokenPath, `${token}\n`, { mode: 0o600 });
-}
-
 export async function buildServer(config: ServerConfig, options: { database?: Database } = {}): Promise<DeviceServerInstance> {
   const db = options.database ?? (config.databaseDriver === 'postgres'
     ? new PostgresDatabase(config.databaseUrl!, { max: config.databasePoolMax })
@@ -325,7 +298,10 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
   let reportBackgroundFailure: ScheduledTaskReporter = reportScheduledFailure;
   const dispatcher = new EventDispatcher(db, config, (error) => reportBackgroundFailure(error));
   let reconciler: Reconciler | undefined;
-  await ensureSetupToken(db, config);
+  if (!(await db.get('SELECT singleton FROM server_settings WHERE singleton=1'))) {
+    await db.close();
+    throw new Error('Database is not migrated. Run the migrate command explicitly.');
+  }
   const dummyPasswordHash = await hashPassword(opaqueToken());
   const ipRateLimitIdentityHash = tokenHash('voicecan-login-ip-rate-limit-v1', config.groupTokenPepper);
 
@@ -338,6 +314,15 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
   const metrics = new Metrics();
   const deviceAuthFailures = new Map<string, { failures: number; blockedUntil: number }>();
   const deviceAuthBlocked = (key: string): boolean => (deviceAuthFailures.get(key)?.blockedUntil ?? 0) > Date.now();
+  // A new credential supersedes whatever the device presented before it, so the
+  // backoff collected for that identity must not slow down its first connection.
+  const clearDeviceAuthFailures = (...identities: string[]): void => {
+    if (identities.length === 0) return;
+    for (const key of deviceAuthFailures.keys()) {
+      const identity = key.slice(key.indexOf(':') + 1);
+      if (identities.includes(identity)) deviceAuthFailures.delete(key);
+    }
+  };
   const deviceAuthFailed = (key: string): void => {
     const current = deviceAuthFailures.get(key); const failures = Math.min((current?.failures ?? 0) + 1, 10);
     deviceAuthFailures.set(key, { failures, blockedUntil: Date.now() + Math.min(60_000, 250 * 2 ** failures) });
@@ -461,6 +446,8 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
       const viewerRoutes = new Set([
         '/api/v1/auth/refresh', '/api/v1/auth/logout', '/api/v1/auth/change-password',
         '/api/v1/recordings/:id/download-links', '/oauth/authorize',
+        '/api/v1/open-platform/applications/:id/credentials',
+        '/api/v1/open-platform/applications/:id/oauth-clients',
       ]);
       if (!viewerRoutes.has(request.routeOptions.url ?? '')) throw new HttpError(403, 'VIEWER_READ_ONLY', 'Group viewers have read-only access');
     }
@@ -516,10 +503,15 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
   const ensureUploadCapacity = async (expectedSize: number, replacingFileId?: string): Promise<void> => {
     if (expectedSize > config.maxFileBytes) throw new HttpError(413, 'FILE_TOO_LARGE', 'File exceeds the configured maximum');
     const policy = await readStoragePolicy();
+    const selectedIds = db.dialect === 'postgres'
+      ? 'SELECT jsonb_array_elements_text(d.recording_sync_selection::jsonb)'
+      : 'SELECT value FROM json_each(d.recording_sync_selection)';
     const usage = await db.get<{ used_bytes: number; reserved_bytes: number }>(`
       SELECT
         COALESCE((SELECT SUM(actual_size) FROM recording_files WHERE status='synced' AND deletion_status<>'object_deleted'),0) AS used_bytes,
-        COALESCE((SELECT SUM(expected_size) FROM recording_files WHERE status IN ('pending','syncing') AND (? IS NULL OR id<>?)),0) AS reserved_bytes`, [replacingFileId ?? null, replacingFileId ?? null]);
+        COALESCE((SELECT SUM(f.expected_size) FROM recording_files f JOIN devices d ON d.id=f.device_id
+          WHERE (? IS NULL OR f.id<>?) AND (f.status='syncing' OR (f.status='pending'
+            AND (d.recording_sync_selection IS NULL OR f.id IN (${selectedIds}))))),0) AS reserved_bytes`, [replacingFileId ?? null, replacingFileId ?? null]);
     if (Number(usage?.used_bytes ?? 0) + Number(usage?.reserved_bytes ?? 0) + expectedSize > policy.maxStorageBytes) throw new HttpError(507, 'STORAGE_QUOTA_EXCEEDED', 'Storage quota exceeded');
     if (config.storageDriver !== 's3_direct') {
       const capacity = await storage.capacity();
@@ -597,6 +589,21 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
   const syncSummary = (summary: Row | null | undefined, device: Row): Record<string, unknown> => ({
     total: Number(summary?.total ?? 0), pending: Number(summary?.pending ?? 0), syncing: Number(summary?.syncing ?? 0), synced: Number(summary?.synced ?? 0), failed: Number(summary?.failed ?? 0), identity_conflict: Number(summary?.identity_conflict ?? 0), discovered_bytes: Number(summary?.discovered_bytes ?? 0), synced_bytes: Number(summary?.synced_bytes ?? 0), queued_bytes: Number(summary?.queued_bytes ?? 0), round_total: Number(device.sync_round_total ?? 0), round_completed: Number(device.sync_round_completed ?? 0), round_started_at: device.sync_round_started_at ?? null, oldest_incomplete_at: summary?.oldest_incomplete_at ?? null, last_synced_at: summary?.last_synced_at ?? null,
   });
+  // A recording whose object slot already holds different bytes fails on its own:
+  // the Device keeps streaming the rest of that file, so the remaining chunks are
+  // drained instead of rejecting them and dropping the whole device connection.
+  const discardingRelays = new Set<string>();
+  const completeRelayFile = async (file: Row, stored: { locator: string; size: number; sha256: string }): Promise<void> => {
+    const completedAt = now();
+    const completedFile = { ...file, actual_size: stored.size, sha256: stored.sha256, synced_at: completedAt, resource_version: Number(file.resource_version ?? 1) + 1 };
+    const prepared = await prepareEvent(file, 'file.synced', { file_id: file.id, device_id: file.device_id, session_id: file.session_id, attribute: file.attribute, file_size: stored.size, sha256: stored.sha256, ...recordingEventFacts(completedFile) });
+    await db.batch([
+      { sql: "UPDATE recording_files SET status='synced',actual_size=?,sha256=?,storage_locator=?,error_code=NULL,synced_at=?,resource_version=resource_version+1,updated_at=? WHERE id=? AND status='syncing' AND transport='server_relay' AND EXISTS(SELECT 1 FROM devices d WHERE d.id=recording_files.device_id AND d.ownership_epoch=? AND d.group_id=?)", params: [stored.size, stored.sha256, stored.locator, completedAt, completedAt, file.id, file.ownership_epoch, file.group_id], expectChanges: 1 },
+      roundCompletionStatement(String(file.device_id), String(file.id), completedAt),
+      ...prepared.statements,
+    ]);
+    dispatcher.scheduleDrain();
+  };
   const planGatewayUpload = async (device: Row, file: Row, uploadBaseUrl: string): Promise<{ fileId: string; uploadUrl: string; offset?: number } | null> => {
     const fileId = String(file.id); const expectedSize = Number(file.expected_size);
     const emitSyncStarted = async (transport: string, attemptId?: string): Promise<void> => {
@@ -608,11 +615,21 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
     await db.run("UPDATE upload_tickets SET failed_at=?,failure_code='SUPERSEDED' WHERE file_id=? AND consumed_at IS NULL AND failed_at IS NULL", [now(), fileId]);
     await db.run("UPDATE s3_upload_attempts SET failed_at=?,failure_code='SUPERSEDED' WHERE file_id=? AND completed_at IS NULL AND failed_at IS NULL", [now(), fileId]);
     for (const attempt of supersededS3) await s3Storage?.deleteStaging(attempt.staging_key).catch(() => undefined);
-    const relayPlan = async (): Promise<{ fileId: string; uploadUrl: string; offset: number }> => {
+    const relayPlan = async (): Promise<{ fileId: string; uploadUrl: string; offset: number } | null> => {
       const offset = await storage.relayOffset(fileId);
       if (offset > expectedSize) throw new Error('RELAY_PARTIAL_TOO_LARGE');
+      discardingRelays.delete(fileId);
       await db.run("UPDATE recording_files SET status='syncing',transport='server_relay',error_code=NULL,updated_at=? WHERE id=? AND status IN ('pending','failed','syncing')", [now(), fileId]);
       await emitSyncStarted('server_relay');
+      // The Device already delivered every byte before the interruption. Asking it
+      // for a chunk past the end of the file only earns a rejection, so the relay
+      // copy is committed here.
+      if (offset === expectedSize) {
+        const current = await db.get<Row>("SELECT f.*,d.group_id,d.ownership_epoch FROM recording_files f JOIN devices d ON d.id=f.device_id WHERE f.id=? AND f.status='syncing'", [fileId]);
+        const stored = await storage.commitRelay(fileId, expectedSize);
+        if (current) await completeRelayFile(current, stored);
+        return null;
+      }
       return { fileId, uploadUrl: '', offset };
     };
     if (config.storageDriver === 'server_relay' || Number(file.force_relay ?? 0) === 1) return relayPlan();
@@ -660,23 +677,30 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
     }
   };
   const appendGatewayRelay = async (fileId: string, offset: number, content: Uint8Array, reportedSize: number): Promise<void> => {
+    if (discardingRelays.has(fileId)) return;
     const terminalBatch = offset + content.byteLength === reportedSize;
     let file = offset === 0 || terminalBatch
       ? await db.get<Row>("SELECT f.*,d.group_id,d.ownership_epoch FROM recording_files f JOIN devices d ON d.id=f.device_id WHERE f.id=? AND f.status='syncing' AND f.transport='server_relay'", [fileId])
       : null;
     if ((offset === 0 || terminalBatch) && !file) throw new Error('RELAY_SESSION_MISSING');
-    const stored = await storage.appendRelay(fileId, offset, content, reportedSize);
+    let stored;
+    try {
+      stored = await storage.appendRelay(fileId, offset, content, reportedSize);
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== 'IMMUTABLE_OBJECT_CONFLICT') throw error;
+      // A stale object with different bytes occupies this file id. Fail the
+      // recording, keep the device connection and drain the rest of this file.
+      discardingRelays.add(fileId);
+      const failedAt = now();
+      await storage.resetRelay(fileId);
+      await db.run("UPDATE recording_files SET status='failed',error_code='FILE_CONTENT_CONFLICT',transport=NULL,actual_size=NULL,sha256=NULL,synced_at=NULL,resource_version=resource_version+1,updated_at=? WHERE id=? AND status='syncing'", [failedAt, fileId]);
+      return;
+    }
     if (!stored) return;
     file ??= await db.get<Row>("SELECT f.*,d.group_id,d.ownership_epoch FROM recording_files f JOIN devices d ON d.id=f.device_id WHERE f.id=? AND f.status='syncing' AND f.transport='server_relay'", [fileId]);
     if (!file) throw new Error('RELAY_SESSION_MISSING');
     if (reportedSize !== Number(file.expected_size)) throw new Error('DEVICE_REPORTED_SIZE_MISMATCH');
-    const completedAt = now(); const completedFile = { ...file, actual_size: stored.size, sha256: stored.sha256, synced_at: completedAt, resource_version: Number(file.resource_version ?? 1) + 1 }; const prepared = await prepareEvent(file, 'file.synced', { file_id: file.id, device_id: file.device_id, session_id: file.session_id, attribute: file.attribute, file_size: stored.size, sha256: stored.sha256, ...recordingEventFacts(completedFile) });
-    await db.batch([
-      { sql: "UPDATE recording_files SET status='synced',actual_size=?,sha256=?,storage_locator=?,error_code=NULL,synced_at=?,resource_version=resource_version+1,updated_at=? WHERE id=? AND status='syncing' AND transport='server_relay' AND EXISTS(SELECT 1 FROM devices d WHERE d.id=recording_files.device_id AND d.ownership_epoch=? AND d.group_id=?)", params: [stored.size, stored.sha256, stored.locator, completedAt, completedAt, file.id, file.ownership_epoch, file.group_id], expectChanges: 1 },
-      roundCompletionStatement(String(file.device_id), String(file.id), completedAt),
-      ...prepared.statements,
-    ]);
-    dispatcher.scheduleDrain();
+    await completeRelayFile(file, stored);
   };
   const gateway = new DeviceGateway(db, await loadNodeGatewayCore(), emitEvent, planGatewayUpload, completeGatewayUpload, appendGatewayRelay, config.maxFileBytes, (event, details, level = 'debug') => {
     if (level === 'warn') app.log.warn(details, event);
@@ -737,7 +761,7 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
   app.get('/', async (_request, reply) => {
     return reply.header('Cache-Control', 'no-store').redirect('/admin');
   });
-  const adminAsset = (name: 'index.html' | 'style.css' | 'app.js' | 'lc3-wasm.wasm') => readFile(new URL(`../../admin-web/dist/${name}`, import.meta.url));
+  const adminAsset = (name: 'index.html' | 'style.css' | 'app.js' | 'lc3-wasm.wasm' | `codex-quickstart/${'en' | 'zh-CN'}.webp`) => readFile(new URL(`../../admin-web/dist/${name}`, import.meta.url));
   app.get('/admin', async (_request, reply) => {
     const [html, css] = await Promise.all([adminAsset('index.html'), adminAsset('style.css')]);
     const styleVersion = createHash('sha256').update(css).digest('hex').slice(0, 16);
@@ -747,6 +771,10 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
   app.get('/admin/style.css', async (_request, reply) => reply.type('text/css; charset=utf-8').header('Cache-Control', 'no-store').send(await adminAsset('style.css')));
   app.get('/admin/app.js', async (_request, reply) => reply.type('text/javascript; charset=utf-8').header('Cache-Control', 'no-store').send(await adminAsset('app.js')));
   app.get('/admin/lc3-wasm.wasm', async (_request, reply) => reply.type('application/wasm').header('Cache-Control', 'no-store').send(await adminAsset('lc3-wasm.wasm')));
+  for (const locale of ['en', 'zh-CN'] as const) {
+    const name = `codex-quickstart/${locale}.webp` as const;
+    app.get(`/admin/${name}`, async (_request, reply) => reply.type('image/webp').header('Cache-Control', 'no-cache').send(await adminAsset(name)));
+  }
   const requireHumanAssetAccess = async (request: FastifyRequest): Promise<void> => {
     const context = await resolveAccess(request);
     if (context.actorType !== 'user') throw new HttpError(403, 'HUMAN_SESSION_REQUIRED', 'Human session required');
@@ -779,20 +807,33 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
   });
 
   app.post('/api/v1/setup/admin', async (request, reply) => {
-    const body = bodyOf(request); const setupToken = requiredString(body, 'setup_token');
-    const username = requiredString(body, 'username', 64); const password = requiredString(body, 'password', 256);
-    const state = await db.get<{ setup_token_hash: string | null; setup_token_expires_at: string | null; setup_completed_at: string | null }>('SELECT setup_token_hash,setup_token_expires_at,setup_completed_at FROM server_settings WHERE singleton=1');
-    if (!state || state.setup_completed_at || !state.setup_token_hash || !state.setup_token_expires_at || state.setup_token_expires_at <= now() || !constantTimeHexEqual(state.setup_token_hash, tokenHash(setupToken))) throw new HttpError(403, 'SETUP_UNAVAILABLE', 'Setup token is invalid or setup is complete');
-    const userId = id('user'); const groupId = id('group'); const timestamp = now(); const passwordHash = await hashPassword(password);
-    const condition = 'EXISTS(SELECT 1 FROM server_settings WHERE singleton=1 AND setup_completed_at IS NULL AND setup_token_hash=? AND setup_token_expires_at>?)';
-    const results = await db.batch([
-      { sql: `INSERT INTO users(id,username,normalized_username,display_name,role,password_hash,created_at,updated_at) SELECT ?,?,?,?,?,?,?,? WHERE ${condition}`, params: [userId, username, normalizeUsername(username), optionalString(body, 'display_name', 128), 'system_admin', passwordHash, timestamp, timestamp, tokenHash(setupToken), timestamp] },
-      { sql: `INSERT INTO user_groups(id,name,created_at,updated_at) SELECT ?,?,?,? WHERE ${condition}`, params: [groupId, 'Default Group', timestamp, timestamp, tokenHash(setupToken), timestamp] },
-      { sql: `INSERT INTO group_memberships(id,user_id,group_id,role,created_at,updated_at) SELECT ?,?,?,?,?,? WHERE ${condition}`, params: [id('membership'), userId, groupId, 'group_admin', timestamp, timestamp, tokenHash(setupToken), timestamp] },
-      { sql: 'UPDATE server_settings SET setup_completed_at=?,setup_token_hash=NULL,setup_token_expires_at=NULL WHERE singleton=1 AND setup_completed_at IS NULL AND setup_token_hash=? AND setup_token_expires_at>?', params: [timestamp, tokenHash(setupToken), timestamp] },
-    ]);
-    if (results[3]?.changes !== 1) throw new HttpError(409, 'SETUP_ALREADY_COMPLETED', 'Setup was completed by another request');
-    await rm(resolve(config.dataDir, 'setup-token'), { force: true });
+    const fetchSite = request.headers['sec-fetch-site'];
+    const origin = request.headers.origin;
+    if (fetchSite === 'cross-site' || fetchSite === 'same-site'
+      || (origin && origin !== new URL(config.publicBaseUrl).origin && origin !== `${request.protocol}://${request.host}`)) {
+      throw new HttpError(403, 'SETUP_ORIGIN_MISMATCH', 'Open the Admin page directly on this server to finish setup');
+    }
+    const state = await db.get<{ setup_completed_at: string | null }>('SELECT setup_completed_at FROM server_settings WHERE singleton=1');
+    if (state?.setup_completed_at) throw new HttpError(403, 'SETUP_UNAVAILABLE', 'Setup is already complete');
+    const body = bodyOf(request);
+    const username = requiredString(body, 'username', 64);
+    const passwordHash = await hashPassword(requiredString(body, 'password', 256), { minimumLength: 1 });
+    const userId = id('user');
+    const groupId = id('group');
+    const timestamp = now();
+    try {
+      await db.batch([
+        { sql: 'UPDATE server_settings SET setup_completed_at=? WHERE singleton=1 AND setup_completed_at IS NULL', params: [timestamp], expectChanges: 1 },
+        { sql: 'INSERT INTO users(id,username,normalized_username,display_name,role,password_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)', params: [userId, username, normalizeUsername(username), optionalString(body, 'display_name', 128), 'system_admin', passwordHash, timestamp, timestamp] },
+        { sql: 'INSERT INTO user_groups(id,name,created_at,updated_at) VALUES(?,?,?,?)', params: [groupId, 'Default Group', timestamp, timestamp] },
+        { sql: 'INSERT INTO group_memberships(id,user_id,group_id,role,created_at,updated_at) VALUES(?,?,?,?,?,?)', params: [id('membership'), userId, groupId, 'group_admin', timestamp, timestamp] },
+      ]);
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('DATABASE_CAS_FAILED')) {
+        throw new HttpError(409, 'SETUP_ALREADY_COMPLETED', 'Setup was completed by another request');
+      }
+      throw error;
+    }
     return success(reply, { user_id: userId, group_id: groupId }, 201);
   });
 
@@ -860,18 +901,52 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
     return success(reply, { csrf_token: csrfToken });
   });
 
-  app.get('/api/v1/settings/device-access', async (request, reply) => {
-    await resolveAccess(request);
-
+  const deviceAddressCheck = () => {
+    const address = app.server.address();
+    const listener = address && typeof address !== 'string' ? { host: address.address, port: address.port } : config;
+    const localHosts = detectedAdvertiseHosts();
+    return { listener, localHosts, check: (url: string) => deviceBindingAddressIssue(url, listener, localHosts) };
+  };
+  const bindingAddressOptions = (request: FastifyRequest) => {
+    const { listener, localHosts, check } = deviceAddressCheck();
     const currentPublicUrl = publicRequestDeviceWsUrl({ ...(request.headers.host ? { requestHost: request.headers.host } : {}), secure: request.protocol === 'https' });
+    const advertised = currentDeviceAdvertiseHosts(config, localHosts);
+    const directHosts = localHosts.includes(listener.host) ? [listener.host, ...advertised] : advertised;
     const candidates = [...new Set([
       ...(config.deviceWssUrl ? [config.deviceWssUrl] : []),
       ...(currentPublicUrl ? [currentPublicUrl] : []),
-      ...currentDeviceAdvertiseHosts(config).map((host) => resolveDeviceWsUrl({ advertiseHost: host, port: config.port })),
+      ...directHosts.map((host) => resolveDeviceWsUrl({ advertiseHost: host, port: listener.port })),
     ])];
-    const preferred = config.deviceWssUrl ?? currentPublicUrl ?? candidates[0] ?? resolveDeviceWsUrl({ advertiseHost: currentDeviceAdvertiseHosts(config)[0] ?? '127.0.0.1', port: config.port });
-    return success(reply, { ble_service_uuid: config.bleServiceUuid, preferred_device_ws_url: preferred, device_ws_urls: candidates.map((url) => ({ url, preferred: url === preferred, host: new URL(url).hostname })) });
-  });
+    const available = candidates.filter((url) => !check(url));
+    const issue = available.length ? null : candidates.map(check).find((code) => code === 'DEVICE_WS_LISTENER_UNREACHABLE') ?? ('DEVICE_WS_ADDRESS_UNAVAILABLE' as const);
+    return { available, issue, check };
+  };
+  const requireBindingAddress = (url: string): void => {
+    const issue = deviceAddressCheck().check(url);
+    if (issue) throw new HttpError(400, issue, deviceBindingAddressMessages[issue]);
+  };
+  const selectBindingAddress = (request: FastifyRequest, requested: string | null): string => {
+    if (requested) {
+      requireBindingAddress(requested);
+      return new URL(requested).href;
+    }
+    const { available, issue } = bindingAddressOptions(request);
+    if (issue) throw new HttpError(400, issue, deviceBindingAddressMessages[issue]);
+    return available[0]!;
+  };
+
+  app.route({ method: ['GET', 'POST'], url: '/api/v1/settings/device-access', async handler(request, reply) {
+    await resolveAccess(request);
+    const { available, issue, check } = bindingAddressOptions(request);
+    const selected = request.method === 'POST' ? optionalString(bodyOf(request), 'device_ws_url', 1000) : null;
+    reply.header('Cache-Control', 'no-store');
+    return success(reply, {
+      ble_service_uuid: config.bleServiceUuid,
+      preferred_device_ws_url: available[0] ?? '',
+      device_ws_urls: available.map((url, index) => ({ url, preferred: index === 0, host: new URL(url).hostname })),
+      device_ws_issue: selected ? check(selected) : issue,
+    });
+  } });
 
 
   app.post('/api/v1/auth/logout', async (request, reply) => {
@@ -1038,12 +1113,14 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
     const offset = query.offset === undefined ? 0 : Number(query.offset);
     const limit = query.limit === undefined ? 20 : Number(query.limit);
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
-        (query.filter !== undefined && !['unfinished', 'all'].includes(String(query.filter)))) throw new HttpError(400, 'INVALID_QUERY', 'Invalid history pagination or filter');
+        (query.filter !== undefined && !['unfinished', 'all', 'archived'].includes(String(query.filter)))) throw new HttpError(400, 'INVALID_QUERY', 'Invalid history pagination or filter');
     const groupId = context.isSystemAdmin ? null : requireGroup(context);
     if (groupId) requireGroupAdmin(context, groupId);
-    const where = [groupId ? 'b.group_id=?' : '1=1'];
-    const params: string[] = groupId ? [groupId] : [];
-    if (query.filter !== 'all') where.push("b.status NOT IN ('completed','canceled') AND NOT EXISTS(SELECT 1 FROM provisioning_sessions p WHERE p.id=b.provisioning_session_id AND p.status='completed')");
+    const archivePredicate = 'EXISTS(SELECT 1 FROM binding_history_archives a WHERE a.binding_intent_id=b.id AND a.user_id=?)';
+    const where = [query.filter === 'archived' ? archivePredicate : `NOT ${archivePredicate}`];
+    const params = [context.actorId];
+    if (groupId) { where.push('b.group_id=?'); params.push(groupId); }
+    if (query.filter !== 'all' && query.filter !== 'archived') where.push("b.status NOT IN ('completed','canceled') AND NOT EXISTS(SELECT 1 FROM provisioning_sessions p WHERE p.id=b.provisioning_session_id AND p.status='completed')");
     const predicate = where.join(' AND ');
     const total = await db.get<{ count: number }>(`SELECT COUNT(*) AS count FROM binding_intents b WHERE ${predicate}`, params);
     const rows = await db.all<Row>(`SELECT b.*,g.name AS group_name,d.sn AS actual_sn,
@@ -1058,6 +1135,23 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
     }
     reply.header('cache-control', 'private, no-store');
     return success(reply, { items, total_count: Number(total?.count ?? 0), limit, offset });
+  });
+
+  app.patch('/api/v1/binding-intents/:id/history', async (request, reply) => {
+    const context = await resolveAccess(request, true);
+    if (context.actorType !== 'user') throw new AccessDeniedError();
+    const intentId = String((request.params as Row).id);
+    const intent = await db.get<{ group_id: string }>('SELECT group_id FROM binding_intents WHERE id=?', [intentId]);
+    if (!intent) throw new AccessDeniedError();
+    requireGroupAdmin(context, intent.group_id);
+    const { archived } = bodyOf(request);
+    if (typeof archived !== 'boolean') throw new HttpError(400, 'INVALID_REQUEST', 'archived must be a boolean');
+    if (archived) {
+      await db.run('INSERT INTO binding_history_archives(user_id,binding_intent_id) VALUES(?,?) ON CONFLICT(user_id,binding_intent_id) DO NOTHING', [context.actorId, intentId]);
+    } else {
+      await db.run('DELETE FROM binding_history_archives WHERE user_id=? AND binding_intent_id=?', [context.actorId, intentId]);
+    }
+    return success(reply, { id: intentId, archived });
   });
 
   app.post('/api/v1/binding-intents/:id/reopen', async (request, reply) => {
@@ -1088,9 +1182,7 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
     }
     const networkMode = body.network_mode === undefined || body.network_mode === 'existing' ? 'existing' : body.network_mode === 'ask' ? 'ask' : (() => { throw new HttpError(400, 'INVALID_NETWORK_MODE', 'network_mode must be existing or ask'); })();
     const locale = body.locale === 'zh-CN' ? 'zh-CN' : 'en';
-    let deviceWsUrl: string;
-    try { deviceWsUrl = resolveDeviceWsUrl({ requested: optionalString(body, 'device_ws_url', 1000), ...(config.deviceWssUrl ? { configured: config.deviceWssUrl } : {}), ...(request.headers.host ? { requestHost: request.headers.host } : {}), advertiseHost: currentDeviceAdvertiseHosts(config)[0] ?? '127.0.0.1', port: config.port }); }
-    catch (error) { throw new HttpError(400, 'INVALID_DEVICE_WS_URL', error instanceof Error ? error.message : 'Device WebSocket URL is invalid'); }
+    const deviceWsUrl = selectBindingAddress(request, optionalString(body, 'device_ws_url', 1000));
 
     const intentId = id('bind'); const launchToken = `vcd_bind_${opaqueToken()}`; const timestamp = now(); const expiresAt = plus(deviceProvisioningCredentialTtlMs);
     await db.run("INSERT INTO binding_intents(id,group_id,created_by,idempotency_key,expected_sn,display_name,resolved_device_ws_url,network_mode,locale,allowed_origin,status,launch_token_hash,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)", [intentId, groupId, context.actorId, idempotencyKey, optionalString(body, 'expected_sn', 128), optionalString(body, 'display_name', 80), deviceWsUrl, networkMode, locale, allowedOrigin, tokenHash(launchToken), expiresAt, timestamp, timestamp]);
@@ -1136,6 +1228,7 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
     const intentId = String((request.params as Row).id); const intent = await requireBrowserIntent(request, intentId); const state = await bindingIntentState(intent);
     if (!['user_action', 'failed', 'ble_selected', 'claimed'].includes(String(state.status)) || String(intent.expires_at) <= now()) throw new HttpError(409, 'BINDING_NOT_CLAIMABLE', 'Binding intent is not ready to claim');
     await assertWebExecutor(intentId);
+    requireBindingAddress(String(intent.resolved_device_ws_url));
     const sessionId = id('provision'); const raw = `vcd_prov_${opaqueToken()}`; const timestamp = now();
     const statements: SqlStatement[] = [{ sql: 'UPDATE binding_intents SET updated_at=updated_at WHERE id=? AND NOT EXISTS(SELECT 1 FROM binding_executors e WHERE e.binding_intent_id=binding_intents.id AND e.handoff_id IS NOT NULL)', params: [intentId], expectChanges: 1 }];
     if (intent.provisioning_session_id) statements.push({ sql: "UPDATE provisioning_sessions SET status='failed',failed_at=?,failure_code='SUPERSEDED_BY_BINDING_RESUME',updated_at=? WHERE id=? AND status IN ('pending','reserved','ble_authenticated','failed')", params: [timestamp, timestamp, intent.provisioning_session_id] });
@@ -1232,6 +1325,7 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
           { sql: 'UPDATE devices SET display_name=COALESCE(display_name,?),updated_at=? WHERE id=?', params: [defaultDisplayName, timestamp, existing.id], expectChanges: 1 },
         ]);
         await protectDeviceCredentials();
+        clearDeviceAuthFailures(sn, existing.id);
         return { provisioning_session_id: session.id, continuation_token: continuationToken, device_id: existing.id, display_name: existing.display_name ?? defaultDisplayName, device_token: encodeDeviceToken(rawDeviceToken), wss_url: deviceWsUrl, recovered: true };
       } finally { rawDeviceToken.fill(0); }
     }
@@ -1244,12 +1338,14 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
       { sql: "INSERT INTO device_credentials(id,device_id,credential_epoch,token_verifier,token_ciphertext,key_version,status,expires_at,created_at) SELECT ?,?,?,?,?,?,'temporary',?,? WHERE EXISTS(SELECT 1 FROM devices WHERE id=? AND claim_status='reserved')", params: [credentialId, deviceId, 1, deviceTokenVerifier(rawDeviceToken, config.groupTokenPepper), encryptSecret(rawDeviceToken, config.masterKey, `${deviceId}:${credentialId}`), config.masterKeyVersion, session.expires_at, timestamp, deviceId], expectChanges: 1 },
     ]);
     await protectDeviceCredentials();
+    clearDeviceAuthFailures(sn, deviceId);
     const encodedDeviceToken = encodeDeviceToken(rawDeviceToken);
     return { provisioning_session_id: session.id, continuation_token: continuationToken, device_id: deviceId, display_name: defaultDisplayName, device_token: encodedDeviceToken, wss_url: deviceWsUrl, recovered: false };
     } finally { rawDeviceToken.fill(0); }
   };
 
   registerNativeHandoffRoutes(app, {
+    requireBindingAddress,
     db, config, claim: claimProvisioning, intentState: bindingIntentState,
     authorizeWeb: async (request, intentId) => {
       if (request.cookies.vc_binding && !request.cookies.vc_session && !request.headers.authorization) {
@@ -1271,10 +1367,9 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
 
   app.post('/api/v1/provisioning-sessions/claim', async (request, reply) => {
     const body = bodyOf(request); const rawGrant = requiredString(body, 'provisioning_token'); const sn = requiredString(body, 'serial_number', 128);
-    let deviceWsUrl: string;
-    try { deviceWsUrl = resolveDeviceWsUrl({ requested: optionalString(body, 'device_ws_url', 1000), ...(config.deviceWssUrl ? { configured: config.deviceWssUrl } : {}), ...(request.headers.host ? { requestHost: request.headers.host } : {}), advertiseHost: currentDeviceAdvertiseHosts(config)[0] ?? '127.0.0.1', port: config.port }); }
-    catch (error) { throw new HttpError(400, 'INVALID_DEVICE_WS_URL', error instanceof Error ? error.message : 'Device WebSocket URL is invalid'); }
     const session = await db.get<{ id: string; expected_sn: string | null; group_id: string; allowed_origin: string; expires_at: string; status: string; consumed_at: string | null }>("SELECT id,expected_sn,group_id,allowed_origin,expires_at,status,consumed_at FROM provisioning_sessions WHERE public_token_hash=? AND status IN ('pending','failed') AND expires_at>?", [tokenHash(rawGrant), now()]); if (!session || request.headers.origin !== session.allowed_origin || (session.expected_sn && session.expected_sn !== sn)) throw new HttpError(403, 'PROVISIONING_TOKEN_INVALID', 'Provisioning session is invalid');
+    const binding = await db.get<{ resolved_device_ws_url: string }>('SELECT resolved_device_ws_url FROM binding_intents WHERE provisioning_session_id=?', [session.id]);
+    const deviceWsUrl = selectBindingAddress(request, binding?.resolved_device_ws_url ?? optionalString(body, 'device_ws_url', 1000));
     const result = await claimProvisioning(session, body, deviceWsUrl, [webProvisioningFence(session.id)]);
     reply.header('Cache-Control', 'no-store'); return success(reply, result, 201);
   });
@@ -1564,8 +1659,57 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
     } catch (error) { if (error instanceof Error && error.message.startsWith('DATABASE_CAS_FAILED')) throw new HttpError(409, 'TRANSFER_OUT_STATE_CONFLICT', 'Device ownership or credential changed while release was committing'); throw error; }
     gateway.replace(String(transfer.device_id)); dispatcher.scheduleDrain(); reply.header('Cache-Control', 'no-store'); return success(reply, { status: 'completed', device_released: true, recordings_erased: false });
   });
+  const setRecordingSelection = async (device: Row, fileIds: string[] | null): Promise<void> => {
+    const result = await gateway.setRecordingSelection(String(device.id), fileIds, Number(device.ownership_epoch));
+    if (result === 'offline') throw new HttpError(409, 'DEVICE_OFFLINE', 'The device must be online to change the recording selection');
+    if (result === 'busy') throw new HttpError(409, 'DEVICE_TRANSFER_ACTIVE', 'Wait for the current transfer to finish before changing the recording selection');
+    if (result === 'changed') throw new HttpError(409, 'RECORDING_SELECTION_CHANGED', 'Refresh the recording list and select recordings that are still waiting to sync');
+  };
   app.post('/api/v1/devices/:id/sync', async (request, reply) => {
-    const context = await resolveAccess(request, true); const deviceId = String((request.params as Row).id); const key = String(request.headers['idempotency-key'] ?? ''); const result = await openPlatformService.syncDevice(context, deviceId, key); await audit(request, context, 'device.sync_requested', 'command', String(result.id)); return success(reply, result, 202);
+    const context = await resolveAccess(request, true);
+    const deviceId = String((request.params as Row).id);
+    const key = String(request.headers['idempotency-key'] ?? '');
+    if ((request.body as Row | undefined)?.mode === 'all') {
+      requireScope(context, 'devices:sync');
+      if (!key) throw new HttpError(400, 'IDEMPOTENCY_KEY_REQUIRED', 'Idempotency-Key is required');
+      const device = await requireDevice(context, deviceId);
+      if (typeof device.recording_sync_selection === 'string') await setRecordingSelection(device, null);
+    }
+    const result = await openPlatformService.syncDevice(context, deviceId, key);
+    await audit(request, context, 'device.sync_requested', 'command', String(result.id));
+    return success(reply, result, 202);
+  });
+  app.post('/api/v1/devices/:id/recording-sync/selected', async (request, reply) => {
+    const context = await resolveAccess(request, true);
+    requireScope(context, 'devices:sync');
+    requireScope(context, 'recordings:read');
+    const deviceId = String((request.params as Row).id);
+    const device = await requireDevice(context, deviceId);
+    const ids = bodyOf(request).file_ids;
+    if (!Array.isArray(ids) || ids.length === 0 || ids.length > 500 || ids.some((id) => typeof id !== 'string' || !id || id.length > 128)) {
+      throw new HttpError(400, 'INVALID_RECORDING_SELECTION', 'Select between 1 and 500 recording files');
+    }
+    const fileIds = [...new Set(ids as string[])];
+    const files = await db.all<Row>(`SELECT id,status FROM recording_files WHERE device_id=? AND credential_epoch=?
+      AND deletion_status='active' AND id IN (${fileIds.map(() => '?').join(',')})`, [deviceId, device.credential_epoch, ...fileIds]);
+    if (files.length !== fileIds.length) throw new AccessDeniedError();
+    if (files.some((file) => file.status !== 'pending')) throw new HttpError(409, 'RECORDING_SELECTION_CHANGED', 'Refresh the recording list and select recordings that are still waiting to sync');
+    await setRecordingSelection(device, fileIds);
+    await audit(request, context, 'device.recording_selection_requested', 'device', deviceId, String(device.group_id), `${fileIds.length} pending recordings selected`);
+    return success(reply, { device_id: deviceId, selected_count: fileIds.length }, 202);
+  });
+  app.patch('/api/v1/devices/:id/recording-sync/preferences', async (request, reply) => {
+    const context = await resolveAccess(request, true);
+    requireScope(context, 'devices:sync');
+    const deviceId = String((request.params as Row).id);
+    const device = await requireDevice(context, deviceId);
+    const automatic = bodyOf(request).automatic_sync;
+    if (typeof automatic !== 'boolean') throw new HttpError(400, 'INVALID_SYNC_PREFERENCE', 'automatic_sync must be a boolean');
+    const result = await gateway.setAutomaticRecordingSync(deviceId, automatic, Number(device.ownership_epoch));
+    if (result === 'busy') throw new HttpError(409, 'DEVICE_TRANSFER_ACTIVE', 'Wait for the current device operation to finish and try again');
+    if (result !== 'queued') throw new HttpError(409, 'SYNC_PREFERENCE_CHANGED', 'The device connection changed. Refresh and try again');
+    await audit(request, context, 'device.recording_sync_preference_updated', 'device', deviceId, String(device.group_id), automatic ? 'Automatic sync enabled' : 'Automatic sync disabled');
+    return success(reply, { device_id: deviceId, automatic_sync: automatic });
   });
   app.get('/api/v1/devices/:id/recording-sync', async (request, reply) => {
     const context = await resolveAccess(request); requireScope(context, 'devices:read'); requireScope(context, 'recordings:read');
@@ -1592,6 +1736,7 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
       device: { id: String(device.id), online: Boolean(device.online), connection_epoch: Number(device.connection_epoch ?? 0), claim_status: String(device.claim_status ?? 'active'), last_seen_at: device.last_seen_at ? String(device.last_seen_at) : null },
       summary: syncSummary(summary, device),
       active_transfer: await readActiveTransfer(syncing),
+      sync_mode: typeof device.recording_sync_selection === 'string' ? 'selected' : 'automatic',
     });
   });
   app.post('/api/v1/recordings/:id/retry', async (request, reply) => {
@@ -1650,18 +1795,122 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
   app.get('/api/v1/files', async (request, reply) => {
     const context = await resolveAccess(request); requireScope(context, 'files:read'); const guard = sqlGroupGuard(context); const query = request.query as Row; const baseScope = context.isSystemAdmin ? 'admin' : requireGroup(context); const params: unknown[] = [...guard.params]; let where = guard.clause;
     const deletionStatus = query.deletion_status === undefined ? 'active' : String(query.deletion_status); if (!['active','requested','failed','object_deleted'].includes(deletionStatus)) throw new HttpError(400, 'INVALID_DELETION_STATUS', 'Unsupported deletion status'); if (deletionStatus !== 'active' && !context.isSystemAdmin) throw new AccessDeniedError(); where += ' AND f.deletion_status=?'; params.push(deletionStatus);
-    if (query.status) { const status = String(query.status); if (!['pending','syncing','synced','blocked','failed','identity_conflict','canceled'].includes(status)) throw new HttpError(400, 'INVALID_FILE_STATUS', 'Unsupported file status'); where += ' AND f.status=?'; params.push(status); }
+    if (query.status) {
+      // Operators see four states; an identity conflict is a failed recording for them.
+      const status = String(query.status);
+      const filter = status === 'failed' ? ['failed', 'identity_conflict'] : ['pending', 'syncing', 'synced', 'identity_conflict'].includes(status) ? [status] : null;
+      if (!filter) throw new HttpError(400, 'INVALID_FILE_STATUS', 'Unsupported file status');
+      where += ` AND f.status IN (${filter.map(() => '?').join(',')})`; params.push(...filter);
+    }
     if (query.attention !== undefined) { if (query.attention !== 'active') throw new HttpError(400, 'INVALID_FILTER', 'attention must be active'); where += ' AND d.attention_muted_at IS NULL'; }
     if (query.device_id) { where += ' AND f.device_id=?'; params.push(String(query.device_id)); }
+    const groupId = query.group_id === undefined ? undefined : requiredString(query, 'group_id', 128);
+    if (groupId !== undefined) { where += ' AND d.group_id=?'; params.push(groupId); }
     if (query.attribute !== undefined) { const attribute = Number(query.attribute); if (!Number.isSafeInteger(attribute) || attribute < 0 || attribute > 2) throw new HttpError(400, 'INVALID_FILE_ATTRIBUTE', 'Unsupported file attribute'); where += ' AND f.attribute=?'; params.push(attribute); }
     if (query.from) { where += ' AND f.created_at>=?'; params.push(String(query.from)); }
     if (query.to) { where += ' AND f.created_at<=?'; params.push(String(query.to)); }
-    if (query.search) { const search = String(query.search).trim(); if (search.length > 128) throw new HttpError(400, 'INVALID_SEARCH', 'Search is too long'); where += " AND (d.sn LIKE ? ESCAPE '\\' OR CAST(f.session_id AS TEXT)=?)"; params.push(`%${search.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')}%`, search); }
-    const scope = `${baseScope}:${createHash('sha256').update(JSON.stringify({ status: query.status ?? null, deletion_status: deletionStatus, attention: query.attention ?? null, device_id: query.device_id ?? null, attribute: query.attribute ?? null, from: query.from ?? null, to: query.to ?? null, search: query.search ?? null })).digest('hex')}`; const cursor = cursorDecode(query.cursor, scope); const total = await db.get<{ count: number }>(`SELECT COUNT(*) AS count FROM recording_files f JOIN devices d ON d.id=f.device_id WHERE ${where}`, params); const pageParams = [...params]; let pageWhere = where;
-    if (cursor) { pageWhere += ' AND (f.created_at<? OR (f.created_at=? AND f.id<?))'; pageParams.push(cursor.createdAt, cursor.createdAt, cursor.itemId); }
-    const limit = query.limit === undefined ? 50 : Number(query.limit); if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new HttpError(400, 'INVALID_LIMIT', 'limit must be between 1 and 100'); const rows = await db.all<Row>(`SELECT f.* FROM recording_files f JOIN devices d ON d.id=f.device_id WHERE ${pageWhere} ORDER BY f.created_at DESC,f.id DESC LIMIT ?`, [...pageParams, limit + 1]); const items = rows.slice(0, limit); const last = items.at(-1); return success(reply, { items: items.map(mapFile), count: items.length, total_count: Number(total?.count ?? 0), next_cursor: rows.length > limit && last ? cursorEncode(String(last.created_at), String(last.id), scope) : null });
+    // Keep filtering and ordering in the units used by the Admin display.
+    const recordedAt = '(CASE WHEN f.session_id BETWEEN 946684800 AND 1000000000000 THEN CAST(f.session_id AS BIGINT)*1000 WHEN f.session_id BETWEEN 1000000000001 AND 8640000000000000 THEN f.session_id END)';
+    const sort = query.sort ?? 'received_desc';
+    const sortByDuration = sort === 'duration_asc' || sort === 'duration_desc';
+    if (!sortByDuration && sort !== 'received_desc' && sort !== 'recorded_desc' && sort !== 'recorded_asc') throw new HttpError(400, 'INVALID_SORT', 'Unsupported recording sort');
+    for (const [name, comparison] of [['recorded_after', '>='], ['recorded_before', '<']] as const) {
+      const value = query[name];
+      if (value === undefined) continue;
+      const millis = typeof value === 'string' && /^-?\d+$/.test(value) ? Number(value) : NaN;
+      if (!Number.isSafeInteger(millis) || Math.abs(millis) > 8640000000000000) throw new HttpError(400, 'INVALID_FILTER', 'Invalid recording date');
+      where += ` AND ${recordedAt}${comparison}?`;
+      params.push(millis);
+    }
+    if (query.search) {
+      const search = String(query.search).trim();
+      if (search.length > 128) throw new HttpError(400, 'INVALID_SEARCH', 'Search is too long');
+      const pattern = `%${search.toLowerCase().replace(/[!%_]/g, '!$&')}%`;
+      where += " AND (LOWER(d.sn) LIKE ? ESCAPE '!' OR LOWER(COALESCE(d.display_name,'')) LIKE ? ESCAPE '!' OR CAST(f.session_id AS TEXT)=? OR f.id=?)";
+      params.push(pattern, pattern, search, search);
+    }
+    const scope = `${baseScope}:${createHash('sha256').update(JSON.stringify({
+      status: query.status ?? null, deletion_status: deletionStatus, attention: query.attention ?? null, device_id: query.device_id ?? null,
+      attribute: query.attribute ?? null, from: query.from ?? null, to: query.to ?? null, search: query.search ?? null,
+      sort: query.sort, recorded_after: query.recorded_after, recorded_before: query.recorded_before, group_id: groupId,
+    })).digest('hex')}`;
+    const cursor = cursorDecode(query.cursor, scope);
+    const limit = query.limit === undefined ? 50 : Number(query.limit);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new HttpError(400, 'INVALID_LIMIT', 'limit must be between 1 and 100');
+    // Backfill the whole authorized filter before building a duration cursor.
+    if (sortByDuration && !cursor) await fillMissingRecordingDurations(db, storage, s3Storage, where, params);
+    const total = await db.get<{ count: number }>(`SELECT COUNT(*) AS count FROM recording_files f JOIN devices d ON d.id=f.device_id WHERE ${where}`, params);
+    const pageParams = [...params];
+    let pageWhere = where;
+    const ascending = sort === 'recorded_asc' || sort === 'duration_asc';
+    const orderKey = sortByDuration
+      ? `COALESCE(CASE WHEN f.duration_ms>0 THEN f.duration_ms END,${ascending ? Number.MAX_SAFE_INTEGER : 0})`
+      : sort === 'received_desc' ? 'f.created_at' : `COALESCE(${recordedAt},${ascending ? 8640000000000001 : 0})`;
+    if (cursor) {
+      const key = sort === 'received_desc' ? cursor.createdAt : Number(cursor.createdAt);
+      if (typeof key === 'number' && !Number.isSafeInteger(key)) throw new HttpError(410, 'CURSOR_EXPIRED', 'Cursor has an invalid recording sort key');
+      pageWhere += ` AND (${orderKey}${ascending ? '>' : '<'}? OR (${orderKey}=? AND f.id<?))`;
+      pageParams.push(key, key, cursor.itemId);
+    }
+    const rows = await db.all<Row>(`SELECT f.*,d.display_name AS device_name,d.sn AS device_sn,${orderKey} AS page_key
+      FROM recording_files f JOIN devices d ON d.id=f.device_id WHERE ${pageWhere} ORDER BY page_key ${ascending ? 'ASC' : 'DESC'},f.id DESC LIMIT ?`, [...pageParams, limit + 1]);
+    const items = rows.slice(0, limit);
+    const last = items.at(-1);
+    return success(reply, {
+      items: items.map((row) => ({ ...mapFile(row), device_name: row.device_name ?? null, device_sn: row.device_sn ?? null })),
+      count: items.length,
+      total_count: Number(total?.count ?? 0),
+      next_cursor: rows.length > limit && last ? cursorEncode(String(last.page_key), String(last.id), scope) : null,
+    });
   });
-  app.get('/api/v1/files/:id', async (request, reply) => { const context = await resolveAccess(request); requireScope(context, 'files:read'); const guard = sqlGroupGuard(context); const row = await db.get<Row>(`SELECT f.* FROM recording_files f JOIN devices d ON d.id=f.device_id WHERE f.id=? AND ${guard.clause}${context.isSystemAdmin ? '' : " AND f.deletion_status='active'"}`, [String((request.params as Row).id), ...guard.params]); if (!row) throw new AccessDeniedError(); return success(reply, mapFile(row)); });
+  app.get('/api/v1/files/:id', async (request, reply) => {
+    const context = await resolveAccess(request);
+    requireScope(context, 'files:read');
+    const guard = sqlGroupGuard(context);
+    const row = await db.get<Row>(`SELECT f.*,d.display_name AS device_name,d.sn AS device_sn FROM recording_files f JOIN devices d ON d.id=f.device_id WHERE f.id=? AND ${guard.clause}${context.isSystemAdmin ? '' : " AND f.deletion_status='active'"}`, [String((request.params as Row).id), ...guard.params]);
+    if (!row) throw new AccessDeniedError();
+    return success(reply, { ...mapFile(row), device_name: row.device_name ?? null, device_sn: row.device_sn ?? null });
+  });
+  app.post('/api/v1/recording-automation/:action', { bodyLimit: 8192 }, async (request, reply) => {
+    const context = await resolveAccess(request, true);
+    const action = (request.params as Row).action;
+    if (context.actorType !== 'user' || (action !== 'preview' && action !== 'send')) throw new AccessDeniedError();
+    if (request.protocol !== 'https' && !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.ip)) {
+      throw new HttpError(403, 'AUTOMATION_SECURE_CONNECTION_REQUIRED', 'Automation credentials require HTTPS outside loopback');
+    }
+    const body = bodyOf(request);
+    const recordingId = requiredString(body, 'recording_id', 128);
+    const guard = sqlGroupGuard(context);
+    const row = await db.get<Row>(`SELECT f.*,d.group_id,d.ownership_epoch FROM recording_files f
+      JOIN devices d ON d.id=f.device_id WHERE f.id=? AND f.status='synced' AND f.deletion_status='active'
+      AND f.storage_locator IS NOT NULL AND ${guard.clause}`, [recordingId, ...guard.params]);
+    if (!row) throw new AccessDeniedError();
+    const groupId = String(row.group_id);
+    requireGroupAdmin(context, groupId);
+    const file = mapFile(row);
+    const owner = createHash('sha256').update(JSON.stringify([
+      context.actorId, groupId, row.ownership_epoch, file.id, file.revision, file.sha256,
+    ])).digest('hex');
+    const locator = String(row.storage_locator);
+    reply.header('Cache-Control', 'no-store');
+    await audit(request, context, 'recording.automation_' + action + '_requested', 'recording_file', recordingId, groupId);
+    let result: Awaited<ReturnType<typeof relayAutomation>>;
+    try {
+      const audio = action === 'send' ? undefined : locator.startsWith('s3:')
+        ? await s3Storage?.open(locator)
+        : createReadStream(storage.resolveLocator(locator));
+      if (action === 'preview' && !audio) throw new Error('Recording storage unavailable');
+      result = await relayAutomation(config.dataDir, action, { owner, file, settings: body }, audio);
+    } catch {
+      throw new HttpError(503, action === 'send' ? 'AUTOMATION_SEND_NOT_CONFIRMED' : 'AUTOMATION_RUNNER_UNAVAILABLE', 'The automation program did not respond');
+    }
+    if (result.status !== 200) {
+      const code = typeof result.data.code === 'string' && /^AUTOMATION_[A-Z_]+$/.test(result.data.code)
+        ? result.data.code : 'AUTOMATION_RUNNER_UNAVAILABLE';
+      throw new HttpError(result.status >= 400 && result.status <= 599 ? result.status : 502, code, code);
+    }
+    return success(reply, result.data);
+  });
   app.get('/api/v1/files/:id/content', async (request, reply) => {
     const context = await resolveAccess(request); if (context.actorType === 'application_token' || context.actorType === 'oauth') throw new HttpError(410, 'CONTENT_ROUTE_DEPRECATED', 'Create a short-lived recording download link instead'); requireScope(context, 'recordings:read'); reply.header('deprecation', 'true').header('sunset', 'Wed, 06 Aug 2027 00:00:00 GMT').header('link', '</api/v1/recordings/{id}/download-links>; rel="successor-version"'); const guard = sqlGroupGuard(context); const row = await db.get<{ storage_locator: string; id: string; actual_size: number; sha256: string; group_id: string; media_content_type: string; media_filename_extension: string }>(`SELECT f.id,f.storage_locator,f.actual_size,f.sha256,f.media_content_type,f.media_filename_extension,d.group_id FROM recording_files f JOIN devices d ON d.id=f.device_id WHERE f.id=? AND f.status='synced' AND f.deletion_status='active' AND ${guard.clause}`, [String((request.params as Row).id), ...guard.params]); if (!row?.storage_locator) throw new AccessDeniedError(); const size = Number(row.actual_size); let range: { start: number; end: number } | undefined; const requestedRange = request.headers.range;
     if (requestedRange) {
@@ -1670,7 +1919,30 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
       if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= size || end < start) { reply.header('content-range', `bytes */${size}`); throw new HttpError(416, 'RANGE_NOT_SATISFIABLE', 'Requested range is outside the file'); }
       end = Math.min(end, size - 1); range = { start, end }; reply.code(206).header('content-range', `bytes ${start}-${end}/${size}`).header('content-length', String(end - start + 1));
     } else reply.header('content-length', String(size));
-    reply.header('accept-ranges', 'bytes').header('content-type', row.media_content_type || 'application/octet-stream').header('cache-control', 'private, no-store').header('content-disposition', `attachment; filename="${recordingFilename(row)}"`); if (row.sha256) reply.header('etag', `"sha256-${row.sha256}"`); const stream = row.storage_locator.startsWith('s3:') ? await s3Storage?.open(row.storage_locator, range) : createReadStream(storage.resolveLocator(row.storage_locator), range); if (!stream) throw new HttpError(503, 'STORAGE_UNAVAILABLE', 'Storage driver is unavailable'); await audit(request, context, range ? 'file.range_read' : 'file.downloaded', 'recording_file', row.id, row.group_id, range ? `${range.start}-${range.end}` : undefined); return reply.send(stream);
+    const isS3Locator = row.storage_locator.startsWith('s3:');
+    const localPath = isS3Locator ? null : storage.resolveLocator(row.storage_locator);
+    if (localPath) {
+      try {
+        const object = await stat(localPath);
+        if (!object.isFile()) throw new HttpError(404, 'RECORDING_CONTENT_NOT_FOUND', 'The recording object is missing from storage');
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+          request.log.error({ err: error, file_id: row.id, storage_locator: row.storage_locator }, 'recording content object is missing');
+          throw new HttpError(404, 'RECORDING_CONTENT_NOT_FOUND', 'The recording object is missing from storage');
+        }
+        request.log.error({ err: error, file_id: row.id, storage_locator: row.storage_locator }, 'recording content object is unavailable');
+        throw new HttpError(503, 'STORAGE_UNAVAILABLE', 'Recording storage is unavailable');
+      }
+    }
+    reply.header('accept-ranges', 'bytes').header('content-type', row.media_content_type || 'application/octet-stream').header('cache-control', 'private, no-store').header('content-disposition', `attachment; filename="${recordingFilename(row)}"`); if (row.sha256) reply.header('etag', `"sha256-${row.sha256}"`);
+    const stream = isS3Locator ? await s3Storage?.open(row.storage_locator, range) : createReadStream(localPath!, range);
+    if (!stream) throw new HttpError(503, 'STORAGE_UNAVAILABLE', 'Storage driver is unavailable');
+    stream.on('error', (error: Error) => {
+      request.log.error({ err: error, file_id: row.id, storage_locator: row.storage_locator }, 'recording content stream failed');
+      reply.raw.destroy(error);
+    });
+    await audit(request, context, range ? 'file.range_read' : 'file.downloaded', 'recording_file', row.id, row.group_id, range ? `${range.start}-${range.end}` : undefined); return reply.send(stream);
   });
 
   app.put('/api/v1/files/:id/legal-hold', async (request, reply) => {
@@ -1748,7 +2020,7 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
   app.get('/api/v1/admin/backups/status', async (request, reply) => {
     const context = await resolveAccess(request); requireSystemAdmin(context);
     reply.header('cache-control', 'private, no-store');
-    return success(reply, await recoveryBackups.status());
+    return success(reply, await recoveryBackups.status(true));
   });
   app.post('/api/v1/admin/backups/create', async (request, reply) => {
     const context = await resolveAccess(request, true); requireSystemAdmin(context);
@@ -1888,7 +2160,10 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
         WHERE (d.sn=? OR d.id=?) AND d.deleted_at IS NULL AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at>?)
         ORDER BY c.credential_epoch DESC LIMIT 2`, [deviceIdentity, deviceIdentity, now()]);
       const credential = credentials.length === 1 ? credentials[0]! : undefined;
-      if (!credential) { rawToken.fill(0); deviceAuthFailed(authKey); request.log.debug({ device_identity: deviceIdentity, remote_ip: request.ip, matched_credentials: credentials.length, failure_reason: credentials.length > 1 ? 'device_identity_ambiguous' : 'credential_not_found' }, 'device websocket authentication rejected'); socket.close(1008, 'authentication failed'); return; }
+      // A device that still holds a token from an earlier binding has no credential
+      // left to match: it is retrying while Provisioning replaces it, not guessing.
+      // Counting these would rate-limit the fresh credential that is about to be used.
+      if (!credential) { rawToken.fill(0); request.log.debug({ device_identity: deviceIdentity, remote_ip: request.ip, matched_credentials: credentials.length, failure_reason: credentials.length > 1 ? 'device_identity_ambiguous' : 'credential_not_found' }, 'device websocket authentication rejected'); socket.close(1008, 'authentication failed'); return; }
       const deviceId = credential.device_id;
       if (!constantTimeHexEqual(credential.token_verifier, deviceTokenVerifier(rawToken, config.groupTokenPepper))) { rawToken.fill(0); deviceAuthFailed(authKey); request.log.debug({ device_identity: deviceIdentity, device_id: deviceId, remote_ip: request.ip, credential_id: credential.id, failure_reason: 'token_verifier_mismatch' }, 'device websocket authentication rejected'); socket.close(1008, 'authentication failed'); return; }
       let storedToken: Buffer;
@@ -1903,9 +2178,4 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
   dispatcher.start();
   reconciler.start();
   return app;
-}
-
-export async function readSetupToken(config: ServerConfig): Promise<string> {
-  if (config.databaseDriver === 'postgres') throw new Error('PostgreSQL setup uses VOICECAN_SETUP_TOKEN; no local setup-token file exists');
-  return (await readFile(resolve(config.dataDir, 'setup-token'), 'utf8')).trim();
 }

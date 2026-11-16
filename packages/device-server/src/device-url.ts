@@ -1,6 +1,11 @@
 import { BlockList, isIP } from 'node:net';
 
 const loopbackHosts = new Set(['127.0.0.1', 'localhost', '::1']);
+const nonDeviceDestinations = new BlockList();
+nonDeviceDestinations.addSubnet('127.0.0.0', 8);
+nonDeviceDestinations.addAddress('0.0.0.0');
+nonDeviceDestinations.addAddress('::1', 'ipv6');
+nonDeviceDestinations.addAddress('::', 'ipv6');
 const nonPublicAddresses = new BlockList();
 for (const [network, prefix, family] of [
   ['0.0.0.0', 8, 'ipv4'], ['10.0.0.0', 8, 'ipv4'], ['100.64.0.0', 10, 'ipv4'], ['127.0.0.0', 8, 'ipv4'],
@@ -32,6 +37,35 @@ function hostForUrl(hostname: string): string {
 
 function bareHostname(hostname: string): string {
   return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+}
+
+function isLocalOnlyHost(hostname: string): boolean {
+  const host = bareHostname(hostname).toLowerCase().replace(/\.$/, '');
+  const family = isIP(host);
+  return host === 'localhost' || host.endsWith('.localhost') ||
+    (family !== 0 && nonDeviceDestinations.check(host, family === 4 ? 'ipv4' : 'ipv6'));
+}
+
+export const deviceBindingAddressMessages = {
+  INVALID_DEVICE_WS_URL: 'Enter a WebSocket address that the device can reach, such as the server’s local network address or a public domain.',
+  DEVICE_WS_LOOPBACK: 'This address only works on the server computer. Choose a detected local network address or enter the device gateway address.',
+  DEVICE_WS_LISTENER_UNREACHABLE: 'The server is not listening on this local network address. Ask the server administrator to enable local network access, then check again.',
+  DEVICE_WS_ADDRESS_UNAVAILABLE: 'No local network address was detected. Connect the server computer to the device’s network, then check again, or enter a device gateway address.',
+} as const;
+
+export type DeviceBindingAddressIssue = keyof typeof deviceBindingAddressMessages;
+
+export function deviceBindingAddressIssue(value: string, listener: { host: string; port: number }, localHosts: readonly string[]): DeviceBindingAddressIssue | null {
+  let url: URL;
+  try { url = new URL(validateDeviceWsUrl(value)); } catch { return 'INVALID_DEVICE_WS_URL'; }
+  if (isLocalOnlyHost(url.hostname)) return 'DEVICE_WS_LOOPBACK';
+  const host = bareHostname(url.hostname);
+  const listenHost = bareHostname(listener.host);
+  const port = Number(url.port || (url.protocol === 'wss:' ? 443 : 80));
+  // A separate gateway or reverse proxy can forward to a loopback listener.
+  // Check only addresses known to belong to this server on its own port.
+  if (url.protocol === 'ws:' && port === listener.port && localHosts.includes(host) && !['0.0.0.0', '::', host].includes(listenHost)) return 'DEVICE_WS_LISTENER_UNREACHABLE';
+  return null;
 }
 
 /** Returns the current request address only when Host contains a publicly routable IP. */

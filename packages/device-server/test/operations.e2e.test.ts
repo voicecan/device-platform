@@ -34,8 +34,7 @@ test('P0 lifecycle, rate limit, sync recovery, backup restore and key rotation',
     let config = await configured(dataDir);
     migrate(config);
     app = await buildServer(config);
-    const setupToken = (await readFile(join(dataDir, 'setup-token'), 'utf8')).trim();
-    const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { setup_token: setupToken, username: 'admin', password: 'correct horse battery staple' } });
+    const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { username: 'admin', password: 'correct horse battery staple' } });
     assert.equal(setup.statusCode, 201, setup.body);
     const groupId = setup.json().data.group_id as string;
     const userId = setup.json().data.user_id as string;
@@ -165,7 +164,10 @@ test('P0 lifecycle, rate limit, sync recovery, backup restore and key rotation',
     await mkdir(dirname(finalPath), { recursive: true });
     await writeFile(finalPath, content, { flag: 'wx' });
     const uploadPath = new URL(discovered.json().data.upload_url as string).pathname;
-    const raced = await app.inject({ method: 'PUT', url: uploadPath, headers: { 'content-type': 'application/octet-stream', 'content-length': String(content.length) }, payload: content });
+    // A re-upload of the identical bytes is idempotent (covered in storage.test.ts);
+    // different bytes must never replace the immutable object.
+    const conflicting = Buffer.concat([content.subarray(0, content.length - 1), Buffer.from('!')]);
+    const raced = await app.inject({ method: 'PUT', url: uploadPath, headers: { 'content-type': 'application/octet-stream', 'content-length': String(content.length) }, payload: conflicting });
     assert.equal(raced.statusCode, 500);
     const reconciled = await app.inject({ method: 'POST', url: '/api/v1/admin/reconcile', headers, payload: {} });
     assert.equal(reconciled.statusCode, 200, reconciled.body);

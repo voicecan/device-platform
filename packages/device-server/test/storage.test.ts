@@ -14,7 +14,12 @@ test('filesystem storage verifies size and never overwrites a final object', asy
   const stored = await storage.receive('file_abcdef12-3456-7890-abcd-ef1234567890', Readable.from(content), content.length);
   assert.deepEqual(await readFile(storage.resolveLocator(stored.locator)), content);
   assert.equal(storage.transferProgress('file_abcdef12-3456-7890-abcd-ef1234567890')?.bytes, content.length);
-  await assert.rejects(storage.receive('file_abcdef12-3456-7890-abcd-ef1234567890', Readable.from(Buffer.from('overwrite')), 9), /IMMUTABLE_OBJECT_EXISTS/);
+  // A repeated upload of the same bytes is idempotent, a different recording under
+  // the same file id is refused without touching the stored object.
+  const repeated = await storage.receive('file_abcdef12-3456-7890-abcd-ef1234567890', Readable.from(content), content.length);
+  assert.equal(repeated.locator, stored.locator);
+  assert.deepEqual(await readFile(storage.resolveLocator(stored.locator)), content);
+  await assert.rejects(storage.receive('file_abcdef12-3456-7890-abcd-ef1234567890', Readable.from(Buffer.from('overwrite')), 9), /IMMUTABLE_OBJECT_CONFLICT/);
   assert.deepEqual(await readFile(storage.resolveLocator(stored.locator)), content);
 });
 

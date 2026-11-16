@@ -8,7 +8,6 @@ x-device-environment: &device-environment
   VOICECAN_DATABASE_URL: postgresql://voicecan:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/voicecan
   VOICECAN_DATABASE_POOL_MAX: ${VOICECAN_DATABASE_POOL_MAX:-20}
   VOICECAN_TRUST_PROXY: ${VOICECAN_TRUST_PROXY:-loopback,linklocal,uniquelocal}
-  VOICECAN_SETUP_TOKEN: ${VOICECAN_SETUP_TOKEN:?set a 32+ character setup secret}
   VOICECAN_MASTER_KEYRING_JSON: ${VOICECAN_MASTER_KEYRING_JSON:?set the deployment keyring JSON}
   VOICECAN_GROUP_TOKEN_PEPPER: ${VOICECAN_GROUP_TOKEN_PEPPER:?set a base64url 32-byte pepper}
   VOICECAN_STORAGE_DRIVER: s3_direct

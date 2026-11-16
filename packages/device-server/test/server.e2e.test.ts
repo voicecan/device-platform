@@ -27,6 +27,34 @@ function tarFileContents(archive: Buffer): Map<string, Buffer> {
   return files;
 }
 
+test('first-admin setup needs only account fields and admits a single winner', async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'voicecan-first-admin-'));
+  const origin = 'http://127.0.0.1:8787';
+  const config = await loadConfig({ VOICECAN_DATA_DIR: dataDir, VOICECAN_PUBLIC_BASE_URL: origin, VOICECAN_LOG_LEVEL: 'silent' });
+  migrate(config);
+  const app = await buildServer(config);
+  t.after(async () => { await app.close(); await rm(dataDir, { recursive: true, force: true }); });
+  await assert.rejects(stat(join(dataDir, 'setup-token')), { code: 'ENOENT' });
+  const password = 'short';
+  const submit = (username: string, headers = { origin, 'sec-fetch-site': 'same-origin' }) => app.inject({
+    method: 'POST', url: '/api/v1/setup/admin', headers, payload: { username, password },
+  });
+  const crossOrigin = await submit('other-origin', { origin: 'http://other.example.test', 'sec-fetch-site': 'cross-site' });
+  assert.equal(crossOrigin.statusCode, 403);
+  assert.equal(crossOrigin.json().code, 'SETUP_ORIGIN_MISMATCH');
+
+  const names = ['first-candidate', 'second-candidate'];
+  const responses = await Promise.all(names.map((username) => submit(username)));
+  const winner = responses.findIndex((response) => response.statusCode === 201);
+  assert.notEqual(winner, -1);
+  assert.ok([403, 409].includes(responses[1 - winner]!.statusCode));
+  for (const [index, username] of names.entries()) {
+    const login = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username, password } });
+    assert.equal(login.statusCode, index === winner ? 200 : 401);
+  }
+  assert.equal((await submit('late-candidate')).statusCode, 403);
+});
+
 test('independent server setup, immutable upload, group isolation and device transfer', async (t) => {
   const dataDir = await mkdtemp(join(tmpdir(), 'voicecan-device-'));
   const config = await loadConfig({
@@ -75,13 +103,10 @@ test('independent server setup, immutable upload, group isolation and device tra
   const deviceUiBundle = await app.inject({ method: 'GET', url: '/sdk/device-ui.js' });
   assert.match(deviceUiBundle.body, /voicecan-provisioner/);
   assert.doesNotMatch(deviceUiBundle.body, /from\s*["']lit["']/);
-  const setupToken = (await readFile(join(dataDir, 'setup-token'), 'utf8')).trim();
-
-  const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { setup_token: setupToken, username: 'admin', password: 'correct horse battery staple' } });
+  const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { username: 'admin', password: 'correct horse battery staple' } });
   assert.equal(setup.statusCode, 201, setup.body);
-  await assert.rejects(readFile(join(dataDir, 'setup-token'), 'utf8'), { code: 'ENOENT' });
   const setupData = setup.json().data as { group_id: string };
-  const repeat = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { setup_token: setupToken, username: 'other', password: 'correct horse battery staple' } });
+  const repeat = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { username: 'other', password: 'correct horse battery staple' } });
   assert.equal(repeat.statusCode, 403);
 
   const login = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'ADMIN', password: 'correct horse battery staple' } });
@@ -105,7 +130,7 @@ test('independent server setup, immutable upload, group isolation and device tra
   const deviceApp = await app.inject({ method: 'GET', url: '/device/app.js', headers: adminHeaders });
   assert.match(deviceApp.body, /voicecan\.locale/);
   assert.match(deviceApp.body, /绑定 Voicecan 设备/);
-  assert.match(deviceApp.body, /网络配置仅是需要时执行的其中一步/);
+  assert.match(deviceApp.body, /需要时可配置网络/);
   const deviceAccess = await app.inject({ method: 'GET', url: '/api/v1/settings/device-access', headers: adminHeaders });
   assert.equal(deviceAccess.statusCode, 200, deviceAccess.body);
   assert.ok(String(deviceAccess.json().data.preferred_device_ws_url).endsWith('/device/v1/ws'));
@@ -315,6 +340,27 @@ test('independent server setup, immutable upload, group isolation and device tra
   assert.equal(resetResponse.statusCode, 202, resetResponse.body);
   assert.equal(resetResponse.json().data.recordings_deleted, false);
   assert.ok(resetResponse.json().data.reset_count >= 1);
+  const sortedPath = '/api/v1/files?sort=recorded_desc&limit=1&recorded_after=1785744001000&recorded_before=1785744003000';
+  const sorted = await app.inject({ method: 'GET', url: sortedPath, headers: { authorization: `Bearer ${tokenA}` } });
+  assert.equal(sorted.statusCode, 200, sorted.body);
+  assert.equal(sorted.json().data.total_count, 2);
+  assert.equal(sorted.json().data.items[0].session_id, 1_785_744_002);
+  const older = await app.inject({ method: 'GET', url: sortedPath + '&cursor=' + encodeURIComponent(sorted.json().data.next_cursor), headers: { authorization: `Bearer ${tokenA}` } });
+  assert.equal(older.statusCode, 200, older.body);
+  assert.equal(older.json().data.items[0].session_id, 1_785_744_001);
+  assert.equal(older.json().data.next_cursor, null);
+  const mismatched = await app.inject({ method: 'GET', url: sortedPath.replace('recorded_desc', 'recorded_asc') + '&cursor=' + encodeURIComponent(sorted.json().data.next_cursor), headers: { authorization: `Bearer ${tokenA}` } });
+  assert.equal(mismatched.statusCode, 410);
+  const scopedPath = sortedPath + '&group_id=' + encodeURIComponent(setupData.group_id);
+  const scoped = await app.inject({ method: 'GET', url: scopedPath, headers: adminHeaders });
+  assert.equal(scoped.statusCode, 200, scoped.body);
+  assert.equal(scoped.json().data.total_count, 2);
+  const otherGroup = sortedPath + '&group_id=' + encodeURIComponent(groupB);
+  const outsideScope = await app.inject({ method: 'GET', url: scopedPath, headers: { authorization: `Bearer ${tokenB}` } });
+  assert.equal(outsideScope.statusCode, 200, outsideScope.body);
+  assert.deepEqual(outsideScope.json().data.items, []);
+  const wrongGroupCursor = await app.inject({ method: 'GET', url: otherGroup + '&cursor=' + encodeURIComponent(scoped.json().data.next_cursor), headers: adminHeaders });
+  assert.equal(wrongGroupCursor.statusCode, 410);
   const syncWorkspace = await app.inject({ method: 'GET', url: `/api/v1/devices/${deviceId}/recording-sync`, headers: adminHeaders });
   assert.equal(syncWorkspace.statusCode, 200, syncWorkspace.body);
   assert.equal(syncWorkspace.json().data.device.connection_status, 'online');

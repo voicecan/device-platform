@@ -117,7 +117,7 @@ The checked-in Compose binds the Server to loopback. Put an audited TLS reverse 
 
 ## Reset the Edge data and initialize again
 
-There is no `reset` CLI command. A complete Edge reset means removing the whole data directory while the Server is stopped, not only `device-platform.sqlite`. The directory also contains the SQLite WAL/SHM files, immutable recording objects, the setup token (while setup is pending), the deployment keyring, and the Group Token pepper. This operation is irreversible; create and verify a backup first if any data may be needed later.
+There is no `reset` CLI command. A complete Edge reset means removing the whole data directory while the Server is stopped, not only `device-platform.sqlite`. The directory also contains the SQLite WAL/SHM files, immutable recording objects, the deployment keyring, and the Group Token pepper. This operation is irreversible; create and verify a backup first if any data may be needed later.
 
 For the default local configuration (`VOICECAN_DATA_DIR=./data`), stop `npm start` or `npm run dev`, verify that the current directory is the repository root, and run:
 
@@ -137,7 +137,7 @@ npm run migrate
 npm start
 ```
 
-The next Server start creates a new owner-only `data/setup-token`; use it to create the new first System Admin. Deleting only the SQLite file is not supported as a full reset because it leaves old objects and secrets behind.
+After the next Server start, open Admin over a private connection and create the first System Admin before exposing the service. Deleting only the SQLite file is not supported as a full reset because it leaves old objects and secrets behind.
 
 If `VOICECAN_DATA_DIR`, `VOICECAN_DATABASE_FILE`, or `VOICECAN_STORAGE_DIR` is overridden, resolve and inspect every configured path before deleting it. The database or object directory can live outside `VOICECAN_DATA_DIR`, so removing `./data` alone may be incomplete. Never point a recursive deletion command at an unresolved environment variable, the repository root, or a shared directory.
 

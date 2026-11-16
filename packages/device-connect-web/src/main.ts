@@ -1,34 +1,84 @@
 import './style.css';
+import { deviceUiErrorText } from '@voicecan/device-ui';
 import { DEVICE_CONNECT_PROTOCOL, encodeConnectCallback, mountDeviceConnector } from './index.js';
-import type { DeviceConnectCallback, DeviceConnectInit, DeviceConnectReady, DeviceConnectRequest, DeviceConnectResponse } from './index.js';
+import type { DeviceConnectCallback, DeviceConnectInit, DeviceConnectLocale, DeviceConnectReady, DeviceConnectRequest, DeviceConnectResponse } from './index.js';
 import type { ProvisioningBroker } from '@voicecan/device-web';
+import { initialPageLocale, savePageLocale } from './page-locale.js';
 
 const mount = document.querySelector<HTMLElement>('#connect-mount');
 const stateLabel = document.querySelector<HTMLElement>('#connection-state');
-if (!mount || !stateLabel) throw new Error('CONNECT_PAGE_INVALID');
+const errorPanel = document.querySelector<HTMLElement>('#connection-error');
+if (!mount || !stateLabel || !errorPanel) throw new Error('CONNECT_PAGE_INVALID');
 const connectorMount: HTMLElement = mount;
 const connectionStateLabel: HTMLElement = stateLabel;
+const connectionErrorPanel: HTMLElement = errorPanel;
+const languageSelect = document.querySelector<HTMLSelectElement>('#connect-language');
 
 let initialized = false;
-let locale: 'zh-CN' | 'en' = globalThis.navigator.language.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
+let locale = initialPageLocale();
+let languageChosen = false;
+let updateConnectorLocale: ((value: DeviceConnectLocale) => void) | undefined;
+let connectionState: 'state' | 'connected' | 'selecting' | 'openFromAdmin' = 'state';
+let connectionError: unknown;
 const provisioningStatusPollMs = 1_000;
 
 const pageText = {
-  'zh-CN': { title: 'Voicecan 设备绑定', state: '等待管理端连接', connected: '安全会话已连接', heading: '在这台电脑上绑定附近设备', description: '蓝牙操作只发生在当前浏览器。授权和设备归属仍由你的 Voicecan Platform 决定，网络配置仅是绑定流程中需要时执行的一步。', waiting: '正在建立安全会话', openFromAdmin: '请从 Voicecan 管理端打开此页面。', startTitle: '选择要绑定的 Voicecan 设备', startDescription: '点击后浏览器会打开系统蓝牙设备选择器。出于浏览器安全限制，必须由你在此页面主动触发这一步。', startButton: '选择设备并开始绑定', selecting: '正在选择附近设备', footer: '一次性会话 · 凭证不写入 URL · 无第三方脚本' },
-  en: { title: 'Voicecan Device Binding', state: 'Waiting for Admin', connected: 'Secure session connected', heading: 'Bind a nearby device on this computer', description: 'Bluetooth runs only in this browser. Authorization and ownership remain controlled by your Voicecan Platform; network setup is only one step when needed.', waiting: 'Establishing a secure session', openFromAdmin: 'Open this page from Voicecan Admin.', startTitle: 'Choose a Voicecan device to bind', startDescription: 'Click to open the browser Bluetooth device picker. Browser security requires you to trigger this step directly on this page.', startButton: 'Choose device and start binding', selecting: 'Choosing a nearby device', footer: 'One-time session · No credentials in URLs · No third-party scripts' },
+  'zh-CN': {
+    title: 'Voicecan 设备绑定', language: '语言', eyebrow: '安全连接设备', state: '等待管理端连接', connected: '安全会话已连接',
+    heading: '在这台电脑上绑定附近设备',
+    description: '蓝牙操作在当前浏览器中进行。授权和设备归属由你的 Voicecan 平台管理。需要时可在绑定过程中配置网络。',
+    waiting: '正在建立安全会话', noSession: '尚未收到绑定任务', openFromAdmin: '请从 Voicecan 管理端打开此页面。',
+    startTitle: '选择要绑定的 Voicecan 设备', startDescription: '请在此页面点击按钮，打开浏览器的蓝牙设备选择器。',
+    startButton: '选择设备并开始绑定', selecting: '正在选择附近设备', failed: '连接失败',
+    footer: '一次性会话 · 凭证不写入 URL · 无第三方脚本',
+  },
+  en: {
+    title: 'Voicecan Device Binding', language: 'Language', eyebrow: 'SECURE DEVICE CONNECTOR', state: 'Waiting for Admin', connected: 'Secure session connected',
+    heading: 'Bind a nearby device on this computer',
+    description: 'Bluetooth runs only in this browser. Your Voicecan platform controls authorization and device ownership. Configure the network during binding if needed.',
+    waiting: 'Establishing a secure session', noSession: 'No binding task received', openFromAdmin: 'Open this page from Voicecan Admin.',
+    startTitle: 'Choose a Voicecan device to bind', startDescription: 'Use the button on this page to open the browser’s Bluetooth device picker.',
+    startButton: 'Choose device and start binding', selecting: 'Choosing a nearby device', failed: 'Connection failed',
+    footer: 'One-time session · No credentials in URLs · No third-party scripts',
+  },
 } as const;
 
-function applyLocale(nextLocale: 'zh-CN' | 'en'): void {
+function renderConnectionState(): void {
+  const failed = connectionError !== undefined;
+  connectionStateLabel.textContent = pageText[locale][failed ? 'failed' : connectionState];
+  connectionStateLabel.classList.toggle('connected', connectionState === 'connected' && !failed);
+  connectionErrorPanel.hidden = !failed;
+  connectionErrorPanel.textContent = failed ? deviceUiErrorText(locale, connectionError) : '';
+}
+
+function applyLocale(nextLocale: DeviceConnectLocale): void {
   locale = nextLocale;
   const text = pageText[locale];
   document.documentElement.lang = locale;
   document.title = text.title;
-  const values: ReadonlyArray<[string, string]> = [['connect-title', text.heading], ['connect-description', text.description], ['waiting-title', text.waiting], ['waiting-description', text.openFromAdmin], ['connect-footer', text.footer]];
+  if (languageSelect) {
+    languageSelect.value = locale;
+    languageSelect.setAttribute('aria-label', text.language);
+  }
+  const values: ReadonlyArray<[string, string]> = [
+    ['connect-eyebrow', text.eyebrow], ['connect-title', text.heading], ['connect-description', text.description],
+    ['waiting-title', connectionState === 'openFromAdmin' ? text.noSession : text.waiting],
+    ['waiting-description', text.openFromAdmin], ['connect-footer', text.footer],
+    ['start-title', text.startTitle], ['start-description', text.startDescription], ['start-button', text.startButton],
+  ];
   for (const [id, value] of values) { const element = document.getElementById(id); if (element) element.textContent = value; }
-  if (!initialized) connectionStateLabel.textContent = text.state;
+  const spinner = document.querySelector<HTMLElement>('.waiting-card .spinner');
+  if (spinner) spinner.hidden = connectionState === 'openFromAdmin';
+  updateConnectorLocale?.(locale);
+  renderConnectionState();
 }
 
-function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+languageSelect?.addEventListener('change', () => {
+  languageChosen = true;
+  const nextLocale = languageSelect.value === 'zh-CN' ? 'zh-CN' : 'en';
+  savePageLocale(nextLocale);
+  applyLocale(nextLocale);
+});
 
 function callbackUrl(init: DeviceConnectInit, result: DeviceConnectCallback): string {
   const target = new URL(init.callbackUrl);
@@ -50,7 +100,7 @@ function remoteBroker(port: MessagePort): { broker: ProvisioningBroker; request<
   port.start();
   const request = <T>(method: DeviceConnectRequest['method'], payload: Record<string, unknown>, timeoutMs = 20_000): Promise<T> => new Promise((resolve, reject) => {
     const requestId = `connect_${Date.now()}_${sequence += 1}`;
-    const timer = globalThis.setTimeout(() => { pending.delete(requestId); reject(new Error('本地管理端响应超时')); }, timeoutMs);
+    const timer = globalThis.setTimeout(() => { pending.delete(requestId); reject(new Error('CONNECTOR_TIMEOUT')); }, timeoutMs);
     pending.set(requestId, { resolve: (value) => resolve(value as T), reject, timer });
     port.postMessage({ type: 'voicecan-connect:request', version: DEVICE_CONNECT_PROTOCOL, requestId, method, payload } satisfies DeviceConnectRequest);
   });
@@ -90,9 +140,8 @@ function remoteBroker(port: MessagePort): { broker: ProvisioningBroker; request<
 async function initialize(init: DeviceConnectInit, port: MessagePort): Promise<void> {
   if (initialized || init.version !== DEVICE_CONNECT_PROTOCOL || Date.parse(init.expiresAt) <= Date.now()) return;
   initialized = true;
-  applyLocale(init.locale);
-  connectionStateLabel.textContent = pageText[locale].connected;
-  connectionStateLabel.classList.add('connected');
+  connectionState = 'connected';
+  applyLocale(languageChosen ? locale : init.locale === 'zh-CN' ? 'zh-CN' : 'en');
   const remote = remoteBroker(port);
   let provisioningSessionId: string | undefined;
   let deviceId: string | undefined;
@@ -110,7 +159,7 @@ async function initialize(init: DeviceConnectInit, port: MessagePort): Promise<v
         return claim;
       },
     },
-    locale: init.locale,
+    locale,
     coreModuleUrl: new URL('semantic_core.js', globalThis.location.href).href,
     compact: true,
     bleServiceUuid: init.bleServiceUuid ?? '00001a10-0000-1000-8000-00805f9b34fb',
@@ -119,26 +168,29 @@ async function initialize(init: DeviceConnectInit, port: MessagePort): Promise<v
       void remote.request('complete', { sessionId: init.sessionId, state: init.state, result: 'completed', provisioningSessionId, deviceId }, 5_000).then(() => sendFallback('completed'), () => sendFallback('completed'));
     },
     onError: (error) => {
-      connectionStateLabel.textContent = errorMessage(error);
+      connectionError = error;
+      renderConnectionState();
     },
   });
+  updateConnectorLocale = (value) => { connector.element.locale = value; };
 
   const startCard = document.createElement('section');
   startCard.className = 'connect-start-card';
   const startCopy = document.createElement('div');
   startCopy.className = 'connect-start-copy';
   const startTitle = document.createElement('h2');
-  startTitle.textContent = pageText[locale].startTitle;
+  startTitle.id = 'start-title';
   const startDescription = document.createElement('p');
-  startDescription.textContent = pageText[locale].startDescription;
+  startDescription.id = 'start-description';
   const startButton = document.createElement('button');
   startButton.type = 'button';
   startButton.className = 'connect-start-button';
-  startButton.textContent = pageText[locale].startButton;
+  startButton.id = 'start-button';
   startCopy.append(startTitle, startDescription);
   startCard.append(startCopy, startButton);
   connector.element.hidden = true;
   connectorMount.prepend(startCard);
+  applyLocale(locale);
 
   let starting = false;
   connector.element.addEventListener('provisionerror', () => {
@@ -153,20 +205,25 @@ async function initialize(init: DeviceConnectInit, port: MessagePort): Promise<v
     startButton.disabled = true;
     startCard.hidden = true;
     connector.element.hidden = false;
-    connectionStateLabel.textContent = pageText[locale].selecting;
+    connectionError = undefined;
+    connectionState = 'selecting';
+    renderConnectionState();
     await connector.element.startProvisioning();
     starting = false;
     startButton.disabled = false;
-    if (startCard.hidden) connectionStateLabel.textContent = pageText[locale].connected;
+    if (startCard.hidden) { connectionState = 'connected'; renderConnectionState(); }
   });
   try { globalThis.opener = null; } catch { /* cross-browser hardening */ }
 }
 
 globalThis.addEventListener('message', (event: MessageEvent<DeviceConnectInit>) => {
   if (initialized || event.source !== globalThis.opener || event.data?.type !== 'voicecan-connect:init' || event.data.version !== DEVICE_CONNECT_PROTOCOL || event.ports.length !== 1) return;
-  void initialize(event.data, event.ports[0]!);
+  void initialize(event.data, event.ports[0]!).catch(() => {
+    connectionError = new Error('Could not load the device connector. Reopen this page and try again.');
+    renderConnectionState();
+  });
 });
 
+if (!globalThis.opener) connectionState = 'openFromAdmin';
 applyLocale(locale);
 if (globalThis.opener) globalThis.opener.postMessage({ type: 'voicecan-connect:ready', version: DEVICE_CONNECT_PROTOCOL } satisfies DeviceConnectReady, '*');
-else connectionStateLabel.textContent = pageText[locale].openFromAdmin;

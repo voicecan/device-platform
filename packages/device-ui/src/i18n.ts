@@ -51,26 +51,36 @@ const zhCN: Readonly<Record<string, string>> = {
   'Choose device and bind': '选择设备并绑定',
   'Cancel': '取消',
   'Web Bluetooth is unavailable. Use the native Android device tool.': 'Web Bluetooth 不可用，请使用 Android 原生设备工具。',
+  'Web Bluetooth is unavailable': '当前浏览器无法使用 Web Bluetooth。请换用支持该功能的浏览器。',
+  'Use a native provisioner': '当前浏览器无法连接蓝牙设备，请使用支持的原生连接工具。',
   'No Bluetooth device was selected. Choose a nearby device advertising the required Service UUID and try again.': '未选择蓝牙设备。请在浏览器设备列表中选择广播所需 Service UUID 的附近设备，然后重试。',
   'Bluetooth permission was denied by the browser or operating system.': '浏览器或操作系统拒绝了蓝牙权限，请在系统和浏览器设置中允许访问蓝牙。',
   'The browser security policy blocked Bluetooth access.': '浏览器安全策略阻止了蓝牙访问，请使用支持 Web Bluetooth 的桌面版 Chromium 浏览器。',
-  'The Bluetooth chooser must be opened directly from a user action.': '蓝牙设备选择器必须由用户点击直接触发，请重新点击“选择并绑定设备”。',
+  'The Bluetooth chooser must be opened directly from a user action.': '蓝牙设备选择器必须由用户点击直接触发，请重新点击连接按钮。',
   'The browser could not open the Bluetooth device chooser.': '浏览器无法打开蓝牙设备选择器，请确认浏览器支持 Web Bluetooth。',
   'A Bluetooth device connection is already in progress. Wait for it to finish before trying again.': '已有蓝牙设备连接正在进行，请等待其完成后再重试。',
-  'The device did not confirm BLE notifications in time. Keep it awake and in binding mode, then retry.': '设备未及时确认 BLE 通知订阅。请让设备保持唤醒和绑定模式，然后重试。',
-  'Bluetooth connection failed. Keep the device nearby and in pairing mode, then try again.': '蓝牙连接失败。请让设备保持在附近并进入配对模式，然后重试。',
-  'Bluetooth connection failed. Keep the device nearby and in binding mode, then try again.': '蓝牙连接失败。请让设备保持在附近并进入绑定模式，然后重试。',
+  'The device did not confirm Bluetooth notifications in time. Keep it awake and nearby, then retry.': '设备未及时确认蓝牙通知订阅。请让设备保持唤醒并靠近电脑，然后重试。',
+  'Bluetooth connection could not be established. Keep the device awake and nearby, check that Bluetooth is on, and retry. If another app is connected to it, disconnect that app first. On some computers, such as Macs, you may need to disconnect a previously paired device and forget it in system Bluetooth settings. Then return to this page and use the connect button to try again in the browser.': '无法建立蓝牙连接。请确认设备已唤醒、在附近且蓝牙已开启，然后重试。如果其他应用正在连接该设备，请先断开。部分电脑（如 Mac）可能需要先在系统蓝牙设置中断开已配对的设备并选择「忽略此设备」。然后回到此页面，点击连接按钮，由浏览器重新发起连接。',
   'Selected device has no GATT server': '所选设备不支持 GATT 连接。',
+  'The previously selected Bluetooth device no longer exposes a GATT server': '此前选择的蓝牙设备不再提供 GATT 服务。请重新选择设备。',
+  'Bluetooth connection failed after retrying.': '重试后仍无法建立蓝牙连接。请确认设备已唤醒并靠近电脑。',
+  'Bluetooth reconnection failed after retrying.': '重试后仍无法重新连接蓝牙。请确认设备已唤醒并靠近电脑。',
+  'Bluetooth device disconnected': '蓝牙设备已断开连接。',
   'The selected device does not expose the required Voicecan BLE service.': '所选设备未提供 Voicecan 所需的 BLE 服务，请确认设备型号和固件。',
   'The selected device does not expose the required Voicecan BLE service. Confirm the device model and firmware, then try again.': '所选设备未提供 Voicecan 所需的 BLE 服务。请确认设备型号与固件版本后重试。',
-  'The Bluetooth connection ended while discovering the Voicecan service. Keep the device awake, in binding mode, and close other apps using it before retrying.': '发现 Voicecan BLE 服务时连接已断开。请让设备保持唤醒和绑定模式，关闭其他正在连接该设备的应用后重试。',
+  'The Bluetooth connection ended while discovering the Voicecan service. Keep the device awake and nearby, close other apps connected to it, then retry.': '发现 Voicecan 蓝牙服务时连接已断开。请让设备保持唤醒并靠近电脑，关闭其他正在连接设备的应用，然后重试。',
+  'Bluetooth pairing or access was rejected. On some computers, such as Macs, you may need to disconnect a previously paired device and forget it in system Bluetooth settings. Then return to this page and use the connect button to try again in the browser. This does not change its server binding.': '蓝牙配对或访问被拒绝。部分电脑（如 Mac）可能需要先在系统蓝牙设置中断开已配对的设备并选择「忽略此设备」。然后回到此页面，点击连接按钮，由浏览器重新发起连接。这不会改变设备与服务器的绑定。',
   'The browser could not inspect the Voicecan BLE service. Reconnect the device and try again.': '浏览器无法读取 Voicecan BLE 服务。请重新连接设备后重试。',
   'The selected device does not expose the required Voicecan BLE characteristics.': '所选设备未提供 Voicecan 所需的 BLE 特征，请确认设备固件版本。',
   'The selected device does not expose the required Voicecan BLE characteristics. Confirm the firmware version and try again.': '所选设备未提供 Voicecan 所需的 BLE 特征。请确认固件版本后重试。',
-  'The Bluetooth connection ended while reading Voicecan service details. Keep the device awake and retry the binding flow.': '读取 Voicecan BLE 服务详情时连接已断开。请让设备保持唤醒并重新执行绑定流程。',
-  'Bluetooth notifications could not be enabled on the selected device.': '无法启用所选设备的蓝牙通知，请重新进入配对模式后重试。',
-  'The Bluetooth connection ended while enabling device notifications. Keep the device nearby and retry the binding flow.': '启用设备蓝牙通知时连接已断开。请让设备保持在附近并重新执行绑定流程。',
+  'The Bluetooth connection ended while reading Voicecan service details. Keep the device awake and nearby, then reconnect.': '读取 Voicecan 蓝牙服务详情时连接已断开。请让设备保持唤醒并靠近电脑，然后重新连接。',
+  'The browser could not read the Voicecan BLE characteristics. Reconnect the device and try again.': '浏览器无法读取 Voicecan 蓝牙特征。请重新连接设备后重试。',
+  'Bluetooth notifications could not be enabled on the selected device. Reconnect and retry; if this persists, check browser and device firmware compatibility.': '无法启用所选设备的蓝牙通知。请重新连接后重试；若持续失败，请检查浏览器和设备固件兼容性。',
+  'The Bluetooth connection ended while enabling device notifications. Keep the device awake and nearby, then reconnect.': '启用设备蓝牙通知时连接已断开。请让设备保持唤醒并靠近电脑，然后重新连接。',
   'Device selection failed unexpectedly.': '选择蓝牙设备时发生异常，请重试。',
+  'Connect to the nearby device before configuring its network': '请先连接附近设备，再配置其网络。',
+  'The device network did not become available before the timeout': '等待超时，设备仍未确认网络可用。请检查设备的 Wi-Fi 状态和网络连接。',
+  'The device did not confirm its server connection before the timeout': '等待超时，服务器仍未收到设备连接。请检查服务器地址和网络隔离设置。',
   'Device {id} is online.': '设备 {id} 已上线。',
   'Device binding failed': '设备绑定失败',
   'Device console': '设备控制台',
@@ -172,7 +182,6 @@ const zhCN: Readonly<Record<string, string>> = {
   'Waiting for live status': '正在等待设备状态',
   'Status updated at {time}': '状态更新于 {time}',
   'Live status unavailable': '暂时无法读取实时状态',
-  'Server status unavailable': '暂时无法读取服务器状态',
   'Connected nearby device': '已连接附近设备',
   'A controlled transfer that preserves recordings and audit history.': '在保留录音和审计历史的前提下受控迁移设备。',
   'Review impact': '确认影响',
@@ -188,15 +197,90 @@ const zhCN: Readonly<Record<string, string>> = {
   'Enter the one-time transfer grant.': '请输入一次性迁移凭证。',
   'Confirming the nearby device': '正在确认附近设备',
   'Device released safely': '设备已安全释放',
+  'The connection page did not respond in time. Reopen it and try again.': '连接页响应超时，请重新打开后重试。',
+  'This device is already bound. Open its details to connect over Bluetooth.': '此设备已绑定。请打开设备详情并连接蓝牙。',
+  'The binding grant is invalid or expired. Open the original task to continue.': '绑定凭证无效或已过期，请打开原绑定任务继续。',
+  'The binding session is unavailable. Return to the management page and open the binding task again.': '绑定会话已不可用，请返回管理端重新打开绑定任务。',
+  'The device connection was rejected during authentication. Check the selected device and its binding.': '设备拒绝了连接认证，请核对所选设备及其绑定状态。',
+  'The device is being set up in another window or in the app. Continue there or return to Task history.': '设备正在其他窗口或应用中配置。请在原窗口继续，或返回「任务记录」。',
+  'The transfer grant is invalid or expired. Request a new grant from the original server.': '转移凭证无效或已过期，请在原服务器申请新的凭证。',
+  'The selected device does not match the transfer-out session': '所选设备与转移任务不匹配，请选择正确的设备。',
+  'Device transfer-out failed without changing server ownership': '设备转移未完成，服务器归属保持不变。',
+  'The device stopped responding. Keep it awake and nearby, then retry.': '设备未及时响应。请让设备保持唤醒并靠近电脑，然后重试。',
+  'Could not load the device connector. Reopen this page and try again.': '未能加载设备连接器，请重新打开页面后重试。',
+  'Device status unavailable': '暂时无法获取设备状态',
+  'The operation was canceled.': '操作已取消。',
+  'unknown': '未知',
+  'unsupported': '不支持',
+  'idle': '空闲',
 };
 
+const englishStatus: Readonly<Record<string, string>> = {
+  selecting: 'Selecting a device…',
+  connecting: 'Connecting to the device…',
+  inspecting: 'Reading device information…',
+  claiming: 'Requesting the binding credential…',
+  handshaking: 'Authenticating the device…',
+  configuring: 'Configuring the device…',
+  'configuring network': 'Configuring the device network…',
+  'waiting network': 'Waiting for the device network…',
+  'configuring server': 'Setting the server address…',
+  'waiting server': 'Waiting for the server to confirm the connection…',
+  releasing: 'Releasing the device…',
+  released: 'Released',
+  ready: 'Ready',
+  degraded: 'Limited functionality',
+  disconnected: 'Disconnected',
+  failed: 'Failed',
+  unsupported: 'Unsupported',
+  idle: 'Idle',
+};
+
+const errorMessages: Readonly<Record<string, string>> = {
+  CONNECTOR_TIMEOUT: 'The connection page did not respond in time. Reopen it and try again.',
+  DEVICE_ALREADY_CLAIMED: 'This device is already bound. Open its details to connect over Bluetooth.',
+  PROVISIONING_GRANT_MISSING: 'Enter the one-time device binding grant.',
+  PROVISIONING_TOKEN_INVALID: 'The binding grant is invalid or expired. Open the original task to continue.',
+  PROVISIONING_EXPIRED: 'The binding grant is invalid or expired. Open the original task to continue.',
+  PROVISIONING_SESSION_MISSING: 'The binding session is unavailable. Return to the management page and open the binding task again.',
+  PROVISIONING_SESSION_NOT_FOUND: 'The binding session is unavailable. Return to the management page and open the binding task again.',
+  PROVISIONING_STAGE_CONFLICT: 'The binding session is unavailable. Return to the management page and open the binding task again.',
+  AUTHENTICATION_REJECTED: 'The device connection was rejected during authentication. Check the selected device and its binding.',
+  AUTHENTICATION_FAILED: 'The device connection was rejected during authentication. Check the selected device and its binding.',
+  DEVICE_EXECUTOR_ACTIVE: 'The device is being set up in another window or in the app. Continue there or return to Task history.',
+  NATIVE_EXECUTOR_ACTIVE: 'The device is being set up in another window or in the app. Continue there or return to Task history.',
+  SERVER_ONLINE_TIMEOUT: 'The device did not confirm its server connection before the timeout',
+  NETWORK_AVAILABLE_TIMEOUT: 'The device network did not become available before the timeout',
+  WIFI_CONFIGURATION_REJECTED: 'The device runtime reported that Wi-Fi settings were rejected. A connection was not confirmed. This error does not identify a wrong password or an incompatible mixed-security network.',
+  GATT_OPERATION_TIMEOUT: 'The device stopped responding. Keep it awake and nearby, then retry.',
+  TRANSFER_OUT_TOKEN_INVALID: 'The transfer grant is invalid or expired. Request a new grant from the original server.',
+  TRANSFER_OUT_SESSION_NOT_FOUND: 'The transfer grant is invalid or expired. Request a new grant from the original server.',
+  TRANSFER_OUT_DEVICE_MISMATCH: 'The selected device does not match the transfer-out session',
+  TRANSFER_OUT_FAILED: 'Device transfer-out failed without changing server ownership',
+};
+
+export function deviceUiErrorCopy(error: unknown, fallback = 'Device binding failed'): string {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  const summary = message.split('\n', 1)[0]?.trim() ?? '';
+  const explicitCode = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : undefined;
+  const code = explicitCode ?? /^(?:Error: )?([A-Z][A-Z0-9_]{2,})(?:\s*:|$)/.exec(summary)?.[1];
+  if (code && Object.hasOwn(errorMessages, code)) return errorMessages[code]!;
+  if (error instanceof Error && error.name === 'AbortError') return 'The operation was canceled.';
+  return Object.hasOwn(zhCN, summary) ? summary : fallback;
+}
+
 export function normalizeDeviceUiLocale(locale: string | undefined): DeviceUiLocale {
-  return locale === 'zh-CN' ? 'zh-CN' : 'en';
+  return /^zh(?:-|$)/i.test(locale ?? '') ? 'zh-CN' : 'en';
 }
 
 export function deviceUiText(locale: DeviceUiLocale, message: string, values: Readonly<Record<string, string | number>> = {}): string {
   const [summary = message, ...details] = message.split('\n');
-  const template = locale === 'zh-CN' ? (zhCN[summary] ?? summary) : summary;
+  const catalog = locale === 'zh-CN' ? zhCN : englishStatus;
+  const template = Object.hasOwn(catalog, summary) ? catalog[summary]! : summary;
   const translated = template.replace(/\{([a-z]+)\}/gi, (_match, key: string) => String(values[key] ?? `{${key}}`));
   return details.length > 0 ? `${translated}\n${details.join('\n')}` : translated;
+}
+
+export function deviceUiErrorText(locale: DeviceUiLocale, error: unknown, fallback?: string): string {
+  return deviceUiText(locale, deviceUiErrorCopy(error, fallback));
 }

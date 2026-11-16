@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import type { GatewayProtocolCore } from '@voicecan/device-core';
-import type { Database } from '../src/database.js';
+import { DatabaseActor, type Database } from '../src/database.js';
+import { loadConfig } from '../src/config.js';
 import { DeviceGateway, type DeviceGatewayNotice } from '../src/gateway.js';
+import { migrate } from '../src/migrate.js';
 
 class TestSocket extends EventEmitter {
   readonly sent: Uint8Array[] = [];
@@ -15,6 +20,71 @@ class TestSocket extends EventEmitter {
   resume(): void { this.resumeCount += 1; }
   close(code?: number, reason?: string): void { this.closes.push({ ...(code === undefined ? {} : { code }), ...(reason === undefined ? {} : { reason }) }); this.emit('close'); }
 }
+
+test('automatic recording sync can be turned off before connecting and preserves manual selections', async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'voicecan-recording-selection-'));
+  const config = await loadConfig({ VOICECAN_DATA_DIR: dataDir });
+  migrate(config);
+  const db = new DatabaseActor(config.databaseFile);
+  const first = new TestSocket();
+  const second = new TestSocket();
+  t.after(async () => { first.close(); second.close(); await db.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const now = new Date().toISOString();
+  await db.run('INSERT INTO user_groups(id,name,created_at,updated_at) VALUES(?,?,?,?)', ['group-1', 'Fixture', now, now]);
+  await db.run('INSERT INTO devices(id,manufacturer,sn,group_id,created_at,updated_at) VALUES(?,?,?,?,?,?)', ['device-1', 'Fixture', 'fixture-device', 'group-1', now, now]);
+  for (const session of [100, 200, 300]) {
+    await db.run("INSERT INTO recording_files(id,device_id,credential_epoch,session_id,attribute,revision,expected_size,status,created_at,updated_at) VALUES(?,'device-1',1,?,0,1,12,'pending',?,?)", [`file-${session}`, session, now, now]);
+  }
+  const planned: string[] = [];
+  const inventoryStarts: number[] = [];
+  let event: ReturnType<GatewayProtocolCore['process']> = { event: { kind: 'bind_confirmed', firmwareVersion: 'v0.6.8' } };
+  const noop = () => new Uint8Array();
+  const core: GatewayProtocolCore = {
+    createBindRequest: noop, requestFileList: (start) => { inventoryStarts.push(start); return noop(); },
+    requestFileTransfer: noop, requestTimeSync: noop, requestDeviceInfo: noop, requestDeviceStatus: noop,
+    requestDeviceStorage: noop, requestDeviceBattery: noop, requestDeviceControl: noop,
+    requestOta: noop, createOtaChunk: noop, requestOtaStatus: noop, process: () => event,
+  };
+  const gateway = new DeviceGateway(db, core, async () => 'event', async (_device, file) => { planned.push(String(file.id)); return null; }, async () => undefined, async () => undefined, 1024);
+  const until = async (predicate: () => boolean | Promise<boolean>): Promise<void> => {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (await predicate()) return;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.fail('expected device actor work to finish');
+  };
+  const emit = (socket: TestSocket, next: typeof event): void => { event = next; socket.emit('message', new Uint8Array()); };
+  assert.equal(await gateway.setAutomaticRecordingSync('device-1', false, 1), 'queued');
+  await gateway.attach(first, 'device-1', Buffer.alloc(32));
+  emit(first, { event: { kind: 'bind_confirmed', firmwareVersion: 'v0.6.8' } });
+  await until(() => inventoryStarts.length === 1);
+  emit(first, { event: { kind: 'file_list', requestStart: 0, totalCount: 1, batchOffset: 0, files: [{ sessionId: 400, attribute: 0, size: 12 }] } });
+  await until(async () => Boolean((await db.get<{ initial_scan_completed_at: string | null }>("SELECT initial_scan_completed_at FROM devices WHERE id='device-1'"))?.initial_scan_completed_at));
+  assert.deepEqual(planned, [], 'discovering recordings while automatic sync is off does not start uploads');
+  assert.equal((await db.get<{ status: string }>('SELECT status FROM recording_files WHERE session_id=400'))?.status, 'pending');
+  assert.equal(await gateway.setRecordingSelection('device-1', ['file-missing'], 1), 'changed');
+  assert.equal(await gateway.setRecordingSelection('device-1', ['file-300'], 2), 'changed');
+  assert.equal(await gateway.setRecordingSelection('device-1', ['file-100', 'file-200'], 1), 'queued');
+  await until(() => planned.length >= 2);
+  assert.deepEqual(planned, ['file-200', 'file-100']);
+  assert.equal(await gateway.setAutomaticRecordingSync('device-1', false, 1), 'queued');
+  assert.equal((await db.get<{ recording_sync_selection: string }>("SELECT recording_sync_selection FROM devices WHERE id='device-1'"))?.recording_sync_selection, '["file-100","file-200"]');
+
+  await gateway.attach(second, 'device-1', Buffer.alloc(32));
+  emit(second, { event: { kind: 'bind_confirmed', firmwareVersion: 'v0.6.8' } });
+  await until(() => inventoryStarts.length === 2);
+  emit(second, { event: { kind: 'file_list', requestStart: inventoryStarts[1]!, totalCount: 1, batchOffset: 0, files: [{ sessionId: 500, attribute: 0, size: 12 }] } });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.deepEqual(planned, ['file-200', 'file-100'], 'a reconnect must not restart the manual batch while automatic sync is off');
+  assert.equal(await gateway.setRecordingSelection('device-1', ['file-100', 'file-200'], 1), 'queued');
+  await until(() => planned.length >= 4);
+  assert.deepEqual(planned, ['file-200', 'file-100', 'file-200', 'file-100']);
+  const pending = await db.all<{ session_id: number }>("SELECT session_id FROM recording_files WHERE status='pending' AND session_id>=300 ORDER BY session_id");
+  assert.deepEqual(pending.map((file) => file.session_id), [300, 400, 500]);
+
+  assert.equal(await gateway.setAutomaticRecordingSync('device-1', true, 1), 'queued');
+  await until(() => planned.includes('file-300'));
+});
 
 test('gateway keeps the connection on filesystem rejection and rescans after USB exit', async () => {
   const device = { id: 'device-1', group_id: 'group-1', connection_epoch: 7, credential_epoch: 1, claim_status: 'active', model: 'CAPSO', hardware_version: 'B100', firmware_version: 'v0.6.4' };
@@ -44,6 +114,45 @@ test('gateway keeps the connection on filesystem rejection and rescans after USB
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(socket.sent.filter((frame) => frame[0] === 2).length, 2);
     assert.ok(socket.sent.some((frame) => frame[0] === 30));
+    assert.equal(socket.closes.length, 0);
+  } finally { socket.close(); }
+});
+
+test('gateway treats a legacy zero request id in file-list errors as the active inventory', async () => {
+  const runs: Array<{ sql: string; params: unknown[] }> = [];
+  const device = { id: 'device-1', group_id: 'group-1', connection_epoch: 7, credential_epoch: 1, claim_status: 'active', model: 'CAPSO', hardware_version: 'B100', firmware_version: 'v0.6.8' };
+  const database = {
+    get: async (sql: string) => {
+      if (sql.startsWith('UPDATE devices SET online=0,connection_epoch=connection_epoch+1')) return { connection_epoch: 7 };
+      if (sql.includes('SELECT info_updated_at')) return { info_updated_at: '2026-11-03T00:00:00Z' };
+      if (sql.includes('SELECT MAX(session_id)')) return { last: 100 };
+      if (sql.includes('SELECT * FROM devices')) return device;
+      return null;
+    },
+    all: async () => [],
+    run: async (sql: string, params: unknown[] = []) => { runs.push({ sql, params }); return { changes: 1 }; },
+    batch: async () => [{ changes: 1 }, { changes: 1 }, { changes: 1 }],
+  } as unknown as Database;
+  const events = new Map<number, ReturnType<GatewayProtocolCore['process']>>([
+    [10, { event: { kind: 'bind_confirmed', firmwareVersion: 'v0.6.8' } }],
+    [11, { event: { kind: 'file_list_error', result: 1, requestStart: 0 } }],
+  ]);
+  const core: GatewayProtocolCore = {
+    createBindRequest: () => Uint8Array.of(1), requestFileList: () => Uint8Array.of(2), requestFileTransfer: () => Uint8Array.of(3), requestTimeSync: () => Uint8Array.of(4),
+    requestDeviceInfo: () => Uint8Array.of(5), requestDeviceStatus: () => Uint8Array.of(6), requestDeviceStorage: () => Uint8Array.of(7), requestDeviceBattery: () => Uint8Array.of(8), requestDeviceControl: () => Uint8Array.of(9),
+    requestOta: () => Uint8Array.of(20), createOtaChunk: () => Uint8Array.of(21), requestOtaStatus: () => Uint8Array.of(22), process: (frame) => events.get(frame[0]!)!,
+  };
+  const gateway = new DeviceGateway(database, core, async () => 'event', async () => null, async () => undefined, async () => undefined, 1024, () => undefined, { inventoryTimeoutMs: 1_000 });
+  const socket = new TestSocket();
+  try {
+    await gateway.attach(socket, 'device-1', Buffer.alloc(32, 7));
+    socket.emit('message', Uint8Array.of(10));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(await gateway.dispatchSync('device-1', 'command-legacy'), true);
+    await new Promise((resolve) => setImmediate(resolve));
+    socket.emit('message', Uint8Array.of(11));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(runs.some((entry) => entry.sql.includes('error_code=?') && entry.params[0] === 'DEVICE_FILE_LIST_01'), 'a zero-id filesystem error must fail the active inventory immediately');
     assert.equal(socket.closes.length, 0);
   } finally { socket.close(); }
 });
@@ -294,8 +403,8 @@ test('gateway treats an empty incremental file page as no new files and keeps th
       if (sql.startsWith('UPDATE devices SET online=0,connection_epoch=connection_epoch+1')) return { connection_epoch: 7 };
       if (sql.startsWith('SELECT * FROM devices WHERE id=? AND connection_epoch=?')) return { id: 'device-1', group_id: 'group-1', ownership_epoch: 1, connection_epoch: 7, credential_epoch: 1, claim_status: 'active', firmware_version: 'v0.6.8', initial_scan_completed_at: '2026-01-01T00:00:00.000Z' };
       if (sql.startsWith('SELECT MAX(session_id) AS last')) return { last: 5 };
-      if (sql.startsWith('SELECT credential_epoch FROM devices')) return { credential_epoch: 1 };
-      if (sql.startsWith('SELECT credential_epoch,sync_round_total,sync_round_completed FROM devices')) return { credential_epoch: 1, sync_round_total: 1, sync_round_completed: 1 };
+      if (sql.startsWith('SELECT credential_epoch,recording_sync_selection FROM devices')) return { credential_epoch: 1 };
+      if (sql.startsWith('SELECT credential_epoch,sync_round_total,sync_round_completed,recording_sync_selection FROM devices')) return { credential_epoch: 1, sync_round_total: 1, sync_round_completed: 1 };
       if (sql.startsWith('SELECT COUNT(*) AS count FROM recording_files')) return { count: 0 };
       return null;
     },
@@ -451,7 +560,7 @@ test('gateway dispatches recording control while a file transfer is active', asy
       if (sql.startsWith('SELECT MAX(session_id)')) return { last: 0 };
       if (sql.startsWith('SELECT sn,group_id FROM devices')) return { sn: 'SN-1', group_id: 'group-1' };
       if (sql.startsWith('SELECT id FROM devices WHERE deleted_at IS NOT NULL')) return null;
-      if (sql.startsWith('SELECT credential_epoch FROM devices')) return { credential_epoch: 1 };
+      if (sql.startsWith('SELECT credential_epoch,recording_sync_selection FROM devices')) return { credential_epoch: 1 };
       if (sql.includes('FROM recording_files WHERE device_id=? AND credential_epoch=? AND session_id=? AND attribute=? ORDER BY revision DESC')) return file;
       if (sql.includes("FROM recording_files WHERE device_id=? AND credential_epoch=? AND session_id=? AND attribute=? AND status IN")) return file;
       if (sql.startsWith('SELECT * FROM commands WHERE id=?')) return { id: 'cmd-rec', device_id: 'device-1', kind: 'device.recording', status: 'succeeded', payload_json: JSON.stringify({ kind: 'recording', action: 'start' }), idempotency_key: 'rec', created_at: '2026-01-01T00:00:00.000Z', deadline_at: '2026-01-01T00:02:00.000Z', resource_version: 2 };
@@ -503,7 +612,7 @@ test('gateway runs a status query while a file transfer is active', async () => 
       if (sql.startsWith('SELECT MAX(session_id)')) return { last: 0 };
       if (sql.startsWith('SELECT sn,group_id FROM devices')) return { sn: 'SN-1', group_id: 'group-1' };
       if (sql.startsWith('SELECT id FROM devices WHERE deleted_at IS NOT NULL')) return null;
-      if (sql.startsWith('SELECT credential_epoch FROM devices')) return { credential_epoch: 1 };
+      if (sql.startsWith('SELECT credential_epoch,recording_sync_selection FROM devices')) return { credential_epoch: 1 };
       if (sql.includes('FROM recording_files WHERE device_id=? AND credential_epoch=? AND session_id=? AND attribute=? ORDER BY revision DESC')) return file;
       if (sql.includes("FROM recording_files WHERE device_id=? AND credential_epoch=? AND session_id=? AND attribute=? AND status IN")) return file;
       if (sql.includes('SELECT * FROM devices WHERE id=?')) return device;
@@ -548,7 +657,7 @@ test('gateway keeps heartbeat ACKs ahead of slow file transfer persistence', asy
       if (sql.startsWith('SELECT MAX(session_id)')) return { last: 0 };
       if (sql.startsWith('SELECT sn,group_id FROM devices')) return { sn: 'SN-1', group_id: 'group-1' };
       if (sql.startsWith('SELECT id FROM devices WHERE deleted_at IS NOT NULL')) return null;
-      if (sql.startsWith('SELECT credential_epoch FROM devices')) return { credential_epoch: 1 };
+      if (sql.startsWith('SELECT credential_epoch,recording_sync_selection FROM devices')) return { credential_epoch: 1 };
       if (sql.includes('FROM recording_files WHERE device_id=? AND credential_epoch=? AND session_id=? AND attribute=? ORDER BY revision DESC')) return file;
       if (sql.includes("FROM recording_files WHERE device_id=? AND credential_epoch=? AND session_id=? AND attribute=? AND status IN")) return file;
       if (sql.includes('SELECT * FROM devices WHERE id=?')) return device;
@@ -772,7 +881,7 @@ test('gateway prioritizes a newly notified file over an in-flight status query',
       if (sql.startsWith('SELECT * FROM devices WHERE id=? AND connection_epoch=? AND deleted_at IS NULL')) return { id: 'device-1', connection_epoch: 7, credential_epoch: 1, claim_status: 'active', model: 'CAPSO', hardware_version: 'B100', firmware_version: 'v0.6.8', initial_scan_completed_at: '2026-01-01T00:00:00.000Z' };
       if (sql.startsWith('SELECT info_updated_at FROM device_status')) return { info_updated_at: '2026-01-01T00:00:00.000Z' };
       if (sql.startsWith('SELECT MAX(session_id)')) return { last: null };
-      if (sql.startsWith('SELECT credential_epoch,sync_round_total,sync_round_completed FROM devices')) return { credential_epoch: 1, sync_round_total: 0, sync_round_completed: 0 };
+      if (sql.startsWith('SELECT credential_epoch,sync_round_total,sync_round_completed,recording_sync_selection FROM devices')) return { credential_epoch: 1, sync_round_total: 0, sync_round_completed: 0 };
       if (sql.startsWith('SELECT COUNT(*) AS count FROM recording_files')) return { count: 0 };
       if (sql.startsWith('SELECT * FROM devices WHERE id=?')) return { id: 'device-1', credential_epoch: 1, claim_status: 'active', model: 'CAPSO', hardware_version: 'B100', firmware_version: 'v0.6.8' };
       if (sql.startsWith('SELECT sn,group_id FROM devices WHERE id=?')) return { sn: 'SN-1', group_id: 'group-1' };
@@ -1082,8 +1191,8 @@ test('gateway reconciles a rebound device with files already synced under its re
       if (sql.startsWith("SELECT id FROM recording_files WHERE device_id=? AND session_id=? AND attribute=? AND expected_size=? AND status='synced'")) return { id: 'file-old' };
       if (sql.startsWith('SELECT * FROM recording_files WHERE device_id=? AND credential_epoch=?')) return null;
       if (sql.startsWith('SELECT MAX(session_id) AS last')) return { last: null };
-      if (sql.startsWith('SELECT credential_epoch FROM devices')) return { credential_epoch: 1 };
-      if (sql.startsWith('SELECT credential_epoch,sync_round_total,sync_round_completed FROM devices')) return { credential_epoch: 1, sync_round_total: 0, sync_round_completed: 0 };
+      if (sql.startsWith('SELECT credential_epoch,recording_sync_selection FROM devices')) return { credential_epoch: 1 };
+      if (sql.startsWith('SELECT credential_epoch,sync_round_total,sync_round_completed,recording_sync_selection FROM devices')) return { credential_epoch: 1, sync_round_total: 0, sync_round_completed: 0 };
       if (sql.startsWith('SELECT COUNT(*) AS count FROM recording_files')) return { count: 0 };
       return null;
     },
@@ -1178,6 +1287,48 @@ test('gateway falls back to relay when a direct transfer stays silent', async ()
   assert.equal(forceRelay, true);
   assert.equal(plans, 2, 'the watchdog should release the lane and immediately replan through relay');
   socket.close();
+});
+
+test('gateway reconnects before resuming a relay transfer that made no progress', async () => {
+  let plans = 0;
+  const runs: Array<{ sql: string; params: unknown[] }> = [];
+  const file = { id: 'file-100', device_id: 'device-1', credential_epoch: 1, session_id: 100, attribute: 0, expected_size: 12, status: 'pending', transport: 'server_relay', force_relay: 1, resource_version: 1, group_id: 'group-1', ownership_epoch: 1 };
+  const database = {
+    get: async (sql: string) => {
+      if (sql.startsWith('UPDATE devices SET online=0,connection_epoch=connection_epoch+1')) return { connection_epoch: 7 };
+      if (sql.includes('SELECT * FROM devices WHERE id=?')) return { id: 'device-1', group_id: 'group-1', ownership_epoch: 1, connection_epoch: 7, credential_epoch: 1, claim_status: 'active', model: 'CAPSO', hardware_version: 'B100', firmware_version: 'v0.5.2' };
+      if (sql.includes('SELECT info_updated_at')) return { info_updated_at: '2026-11-03T00:00:00Z' };
+      if (sql.startsWith('SELECT credential_epoch,recording_sync_selection FROM devices')) return { credential_epoch: 1, recording_sync_selection: null };
+      if (sql.startsWith('SELECT credential_epoch FROM devices')) return { credential_epoch: 1 };
+      if (sql.includes('FROM recording_files WHERE device_id=?')) return file;
+      return null;
+    },
+    all: async (sql: string) => sql.includes("WHERE f.id=? AND f.status='syncing'") ? [{ ...file, status: 'syncing' }] : [],
+    run: async (sql: string, params: unknown[] = []) => { runs.push({ sql, params: [...params] }); return { changes: 1 }; },
+    batch: async () => [{ changes: 1 }, { changes: 1 }, { changes: 1 }],
+  } as unknown as Database;
+  const events = new Map<number, ReturnType<GatewayProtocolCore['process']>>([
+    [10, { event: { kind: 'bind_confirmed', firmwareVersion: 'v0.5.2' } }],
+    [11, { event: { kind: 'file_list', requestStart: 0, totalCount: 1, batchOffset: 0, files: [{ sessionId: 100, attribute: 0, size: 12 }] } }],
+  ]);
+  const core: GatewayProtocolCore = {
+    createBindRequest: () => Uint8Array.of(1), requestFileList: () => Uint8Array.of(2), requestFileTransfer: () => Uint8Array.of(3), requestTimeSync: () => Uint8Array.of(4),
+    requestDeviceInfo: () => Uint8Array.of(5), requestDeviceStatus: () => Uint8Array.of(6), requestDeviceStorage: () => Uint8Array.of(7), requestDeviceBattery: () => Uint8Array.of(8), requestDeviceControl: () => Uint8Array.of(9),
+    requestOta: () => Uint8Array.of(20), createOtaChunk: () => Uint8Array.of(21), requestOtaStatus: () => Uint8Array.of(22), process: (frame) => events.get(frame[0]!)!,
+  };
+  const gateway = new DeviceGateway(database, core, async () => 'event', async () => { plans += 1; return { fileId: 'file-100', uploadUrl: '', offset: 0 }; }, async () => undefined, async () => undefined, 1024, () => undefined, { transferRelayNoProgressMs: 5 });
+  const socket = new TestSocket();
+  try {
+    await gateway.attach(socket, 'device-1', Buffer.alloc(32, 7));
+    socket.emit('message', Uint8Array.of(10)); socket.emit('message', Uint8Array.of(11));
+    const deadline = Date.now() + 2_000;
+    while (socket.closes.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(plans, 1, 'the stalled relay must not be requeued on the old connection');
+    assert.ok(socket.closes.some((entry) => entry.code === 1012 && entry.reason === 'relay no progress; reconnecting'), 'the server must close deliberately so the reconnect gets a clean file lane');
+    assert.ok(runs.some((entry) => entry.sql.includes("status='pending'") && entry.params.includes('DEVICE_TRANSFER_RELAY_NO_PROGRESS')), 'the interrupted relay must remain pending for resume after reconnect');
+  } finally { socket.close(); }
 });
 
 test('gateway preserves interrupted work and forces direct uploads through relay after reconnect', async () => {

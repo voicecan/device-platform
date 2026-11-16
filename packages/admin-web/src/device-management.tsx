@@ -1,41 +1,35 @@
+import { displayDemoName } from './resource-labels.js';
+import { errorCopy, LocaleContext } from './i18n.js';
 import { connectionReading, connectionReport, type ConnectionReading } from './connection-reading.js';
 import { advanceConnection, connectionAdvice, connectionErrorCode, stageLabels, type ConnectionEvent, type ConnectionStage } from './connection-diagnostics.js';
-import { connectDeviceNetwork } from './connect-device-network.js';
-import { useEffect, useRef, useState } from 'react';
+import { connectDeviceNetwork, type WifiSettings } from './connect-device-network.js';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { connectBoundDevice, type BluetoothDeviceHandle, type BoundDeviceMaintenance, type DeviceControl } from '@voicecan/device-connect-web';
 import { api, apiBinary, apiBinaryUpload, errorMessage } from './api.js';
 import { randomUuidV4 } from './random.js';
 import { recordingModeControl, recordingPrimaryControl, recordingResultMessage, recordingSegmentDurationSupported, recordingSegmentLabel, recordingSegmentOptions, waitForRecordingCommand, type RecordingControlCommand } from './recording-control.js';
-import { InlineLc3Player } from './recording-player.js';
-import { formatIsoTimestamp, formatSessionTimestamp, isoTimestampTitle, sessionTimestamp, sessionTimestampTitle } from './recording-timestamp.js';
-import { deviceConnectionState, recordingSyncCounts, currentDeviceOptions } from './device-connection-state.js';
-import { Button, DataTable, Field, Icon, Select, collectionOf, formatLocalDateTime, type Translate } from './ui.js';
+import { DEFAULT_AUTO_SHUTDOWN_INTERVAL, DEFAULT_RECORDING_SEGMENT_MINUTES, isAutoShutdownInterval, readDeviceControlPreferences, saveDeviceControlPreferences } from './device-control-preferences.js';
+import { RecordingLibrary } from './recording-library.js';
+import type { RecordingEntry } from './recording-entry.js';
+import { devicePageUrl, type DevicePage } from './navigation.js';
+import { deviceConnectionState, recordingSyncCounts } from './device-connection-state.js';
+import { DeviceWifiDialog } from './device-wifi-dialog.js';
+import { RecordingStorageNotice, useRecordingStorageCheck } from './setup-preflight.js';
+import { Button, DataTable, Field, Icon, Select, Toast, collectionOf, formatLocalDateTime, type Translate } from './ui.js';
 
 type DeviceRow = Record<string, unknown>;
 type BleInfo = { model: string; serialNumber: string; hardwareVersion: string; firmwareVersion: string };
 type BleIdentity = { id?: string; name?: string };
 type BleConnectOptions = { device?: BluetoothDeviceHandle; deviceId?: string; deviceName?: string; skipTimeSync?: boolean; allowPrompt?: boolean; silent?: boolean };
-type SyncFile = {
-  id: string; session_id: number; attribute: number; expected_size: number; actual_size: number | null;
-  status: string; transport: string | null; error_code: string | null; created_at: string; updated_at: string; synced_at?: string | null;
-  media?: { content_type?: string | null; filename_extension?: string | null; codec?: string | null };
-};
 type ActiveTransfer = {
   file_id: string; expected_size: number; transferred_bytes: number | null; started_at: string;
   bytes_per_second: number | null; transport: string | null;
 };
-type SyncWorkspace = {
-  device: DeviceRow & { connection_epoch: number; connection_status: string };
-  summary: { total: number; pending: number; syncing: number; synced: number; failed: number; identity_conflict: number; discovered_bytes: number; synced_bytes: number; queued_bytes: number; round_total: number; round_completed: number; round_started_at: string | null; oldest_incomplete_at: string | null; last_synced_at: string | null };
-  files: SyncFile[];
-  active_transfer: ActiveTransfer | null;
-  latest_command: Record<string, unknown> | null;
-  reset_policy: { deletes_recordings: false; default_scope: string; stale_after_seconds: number };
-};
 type SyncProgress = {
   device: { id: string; online: boolean; connection_epoch: number; claim_status: string; last_seen_at: string | null };
-  summary: SyncWorkspace['summary'];
+  summary: { total: number; pending: number; syncing: number; synced: number; failed: number; synced_bytes: number; round_total: number; round_completed: number };
   active_transfer: ActiveTransfer | null;
+  sync_mode?: 'selected' | 'automatic';
 };
 type DeviceStatusSnapshot = {
   source: 'ws' | 'ble'; record_state: number | null; record_mode: number | null; microphone_mode: number | null; microphone_gain_db: number | null;
@@ -76,14 +70,24 @@ function percentageLabel(value: number | null): string {
   return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)}%`;
 }
 
-export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = true, onDevicesRefresh }: { devices: unknown; t: Translate; canEdit: boolean; canRelease: boolean; canSync?: boolean; onDevicesRefresh: () => void }) {
-  const items = collectionOf(devices);
-  const requested = new URLSearchParams(globalThis.location.search).get('device') ?? '';
-  const [deviceId, setDeviceId] = useState(requested);
+export function DeviceManagement({ deviceId, page, onSelectPage, t, canEdit, canRelease, canSync = true, onDevicesRefresh }: {
+  deviceId: string; page: DevicePage; onSelectPage: (page: DevicePage) => void; t: Translate;
+  canEdit: boolean; canRelease: boolean; canSync?: boolean; onDevicesRefresh: () => void;
+}) {
+  const locale = useContext(LocaleContext);
+  const { blocked: storageBlocked } = useRecordingStorageCheck(page === 'recordings' && canRelease);
   const selectedDevice = useRef(deviceId);
   selectedDevice.current = deviceId;
-  const [workspace, setWorkspace] = useState<SyncWorkspace>();
+  const [workspace, setWorkspace] = useState<SyncProgress>();
   const loadSequence = useRef(0);
+  const progressSequence = useRef(0);
+  const lastProgressSample = useRef<{ fileId: string; bytes: number } | undefined>(undefined);
+  const quietLoadTimer = useRef<ReturnType<typeof globalThis.setTimeout> | undefined>(undefined);
+  const syncedCount = useRef<number | undefined>(undefined);
+  const activeTransferRef = useRef(false);
+  const fastPollUntil = useRef(0);
+  const [displayTransfer, setDisplayTransfer] = useState<ActiveTransfer | null>(null);
+  const displayTransferRef = useRef<ActiveTransfer | null>(null);
   const [refreshError, setRefreshError] = useState('');
   const [capabilities, setCapabilities] = useState<unknown>();
   const [commands, setCommands] = useState<unknown>();
@@ -91,9 +95,9 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
   const [bleConnected, setBleConnected] = useState(false);
   const [bleInfo, setBleInfo] = useState<BleInfo>();
   const [connectionReadings, setConnectionReadings] = useState<ConnectionReading[]>([]);
-  const [wifiEditorOpen, setWifiEditorOpen] = useState(false);
-  const [autoShutdown, setAutoShutdown] = useState('never');
-  const [recordingSegment, setRecordingSegment] = useState('0');
+  const [wifiDialogOpen, setWifiDialogOpen] = useState(false);
+  const [autoShutdown, setAutoShutdown] = useState<string>(DEFAULT_AUTO_SHUTDOWN_INTERVAL);
+  const [recordingSegment, setRecordingSegment] = useState(String(DEFAULT_RECORDING_SEGMENT_MINUTES));
   const autoShutdownTouched = useRef(false);
   const bleSession = useRef<BoundDeviceMaintenance | undefined>(undefined);
   const recordingControlAbort = useRef<AbortController | undefined>(undefined);
@@ -110,7 +114,7 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
   busyRef.current = busy;
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [deleteFileTarget, setDeleteFileTarget] = useState<SyncFile | null>(null);
+  const [deleteFileTarget, setDeleteFileTarget] = useState<RecordingEntry | null>(null);
   const [deleteFileReason, setDeleteFileReason] = useState('');
   const [deleteFileError, setDeleteFileError] = useState('');
   const [connectionEvents, setConnectionEvents] = useState<ConnectionEvent[]>([]);
@@ -118,7 +122,6 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
   const connectionStep = (stage: ConnectionStage): void => setConnectionEvents((events) => advanceConnection(events, stage));
   const [editing, setEditing] = useState(false);
   const [displayName, setDisplayName] = useState('');
-  const [recordingPage, setRecordingPage] = useState(0);
   const speedSample = useRef<{ at: number; bytes: number } | undefined>(undefined);
   const progressCounts = useRef<string | undefined>(undefined);
   const [transferSpeed, setTransferSpeed] = useState<number | null>(null);
@@ -126,23 +129,16 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
   const [firmware, setFirmware] = useState<FirmwareWorkspace>();
   const [otaProgress, setOtaProgress] = useState<number | null>(null);
   const [uploadFile, setUploadFile] = useState<File>();
+  const firmwarePicker = useRef<HTMLInputElement>(null);
   const [uploadVersion, setUploadVersion] = useState('');
   const [uploadCrc16, setUploadCrc16] = useState('');
   const [uploadMaxBleChunk, setUploadMaxBleChunk] = useState('0');
   const [uploadNotes, setUploadNotes] = useState('');
-  const [wifiSsid, setWifiSsid] = useState('');
-  const [wifiPassword, setWifiPassword] = useState('');
-  const [wifiEncryption, setWifiEncryption] = useState<'open' | 'wpa2' | 'wpa3'>('wpa2');
-
-  useEffect(() => {
-    if (requested) {
-      if (requested !== deviceId) setDeviceId(requested);
-      return;
-    }
-
-  }, [deviceId, items, requested]);
-
   useEffect(() => () => { recordingControlAbort.current?.abort(); }, [deviceId]);
+  useEffect(() => {
+    if (page !== 'recordings') setDeleteFileTarget(null);
+    if (page !== 'details') setWifiDialogOpen(false);
+  }, [page]);
 
   // WSS status is cached by the gateway; BLE reads back the nearby device.
   useEffect(() => {
@@ -175,37 +171,67 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
     const sequence = ++loadSequence.current;
     if (!quiet) setBusy('loading');
     try {
-      if (quiet) {
-        const [nextWorkspace, nextStatus] = await Promise.all([
-          api<SyncWorkspace>(`/devices/${encodeURIComponent(selected)}/recording-sync`),
-          api<DeviceStatusWorkspace>(`/devices/${encodeURIComponent(selected)}/status`),
-        ]);
-        if (sequence !== loadSequence.current || selected !== selectedDevice.current) return;
-        setWorkspace(nextWorkspace); setDeviceStatus(nextStatus); setRefreshError('');
-        return;
-      }
-      const [nextWorkspace, nextCapabilities, nextCommands, nextStatus] = await Promise.all([
-        api<SyncWorkspace>(`/devices/${encodeURIComponent(selected)}/recording-sync`),
-        api(`/devices/${encodeURIComponent(selected)}/capabilities`),
-        api(`/devices/${encodeURIComponent(selected)}/commands`),
-        api<DeviceStatusWorkspace>(`/devices/${encodeURIComponent(selected)}/status`),
+      const base = '/devices/' + encodeURIComponent(selected);
+      const [nextWorkspace, nextCommands, nextStatus, nextCapabilities] = await Promise.all([
+        api<SyncProgress>(base + '/recording-progress'),
+        api(base + '/commands'),
+        api<DeviceStatusWorkspace>(base + '/status'),
+        quiet ? Promise.resolve(undefined) : api(base + '/capabilities'),
       ]);
       if (sequence !== loadSequence.current || selected !== selectedDevice.current) return;
-      setWorkspace(nextWorkspace); setCapabilities(nextCapabilities); setCommands(nextCommands); setDeviceStatus(nextStatus); setRefreshError('');
+      setWorkspace(nextWorkspace);
+      if (!quiet) setCapabilities(nextCapabilities);
+      setCommands(nextCommands); setDeviceStatus(nextStatus); setRefreshError('');
     } catch (cause) { if (sequence === loadSequence.current) setRefreshError(errorMessage(cause)); }
     finally { if (sequence === loadSequence.current) setBusy((value) => value === 'loading' ? '' : value); }
   };
 
   const loadProgress = async (selected = deviceId): Promise<void> => {
     if (!selected || selected !== selectedDevice.current || globalThis.document?.visibilityState === 'hidden') return;
+    const sequence = ++progressSequence.current;
     try {
       const progress = await api<SyncProgress>(`/devices/${encodeURIComponent(selected)}/recording-progress`);
-      if (selected !== selectedDevice.current) return;
-      setWorkspace((current) => current && String(current.device.id) === selected
-        ? { ...current, device: { ...current.device, online: progress.device.online, connection_epoch: progress.device.connection_epoch, claim_status: progress.device.claim_status, last_seen_at: progress.device.last_seen_at }, summary: progress.summary, active_transfer: progress.active_transfer }
-        : current);
+      // A slow response that lands after a newer one would drag the bar backwards.
+      if (sequence !== progressSequence.current || selected !== selectedDevice.current) return;
+      const active = progress.active_transfer;
+      const previous = lastProgressSample.current;
+      if (active && previous && previous.fileId === active.file_id && typeof active.transferred_bytes === 'number' && active.transferred_bytes < previous.bytes) {
+        // Within one file the transferred offset only grows; hold the high-water mark.
+        active.transferred_bytes = previous.bytes;
+      }
+      lastProgressSample.current = active && typeof active.transferred_bytes === 'number' ? { fileId: active.file_id, bytes: active.transferred_bytes } : undefined;
+      // A file leaves active_transfer as soon as the last chunk lands, and the
+      // next request only arrives a few hundred ms later. Keep the finished bar
+      // at 100% for that gap instead of blanking it until the next file starts.
+      const shown = displayTransferRef.current;
+      if (active) {
+        displayTransferRef.current = active;
+        setDisplayTransfer(active);
+      } else if (shown && (progress.summary.pending > 0 || progress.summary.syncing > 0)) {
+        const completed = { ...shown, transferred_bytes: shown.expected_size };
+        displayTransferRef.current = completed;
+        setDisplayTransfer(completed);
+      } else if (shown) {
+        displayTransferRef.current = null;
+        setDisplayTransfer(null);
+      }
+      setWorkspace(progress);
       const next = `${progress.summary.total}:${progress.summary.pending}:${progress.summary.syncing}:${progress.summary.synced}:${progress.summary.failed}`;
-      if (progressCounts.current !== undefined && progressCounts.current !== next) void load(selected, true);
+      // Only a finished upload changes row state, so refresh the page once per
+      // completed file (bursts collapse into one request) instead of on every
+      // pending/syncing transition.
+      const finishedOne = syncedCount.current !== undefined && progress.summary.synced > syncedCount.current;
+      syncedCount.current = progress.summary.synced;
+      // Keep the fast poll alive for a while after a finished file: the next
+      // request goes out ~200 ms later and the gap must not hide that start.
+      if (finishedOne || progress.active_transfer) fastPollUntil.current = Date.now() + 30_000;
+      activeTransferRef.current = Boolean(progress.active_transfer) || Date.now() < fastPollUntil.current;
+      if (finishedOne && quietLoadTimer.current === undefined) {
+        quietLoadTimer.current = globalThis.setTimeout(() => {
+          quietLoadTimer.current = undefined;
+          void load(selected, true);
+        }, 300);
+      }
       progressCounts.current = next;
     } catch { /* the slower workspace refresh owns the visible error state */ }
   };
@@ -217,9 +243,14 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
     try { const saved = deviceId ? globalThis.sessionStorage?.getItem(`voicecan.ble.device.${deviceId}`) : null; bleIdentity.current = saved ? JSON.parse(saved) as BleIdentity : {}; }
     catch { bleIdentity.current = {}; }
     setBleInfo(undefined); setBleConnected(false);
-    setConnectionReadings([]); setWifiEditorOpen(false); setRefreshError(''); setConnectionEvents([]); setDiagnosticNotice('');
-    setWorkspace(undefined); setCapabilities(undefined); setCommands(undefined); setDeviceStatus(undefined); setFirmware(undefined); setOtaProgress(null); setError(''); setNotice(''); setRecordingPage(0); autoShutdownTouched.current = false; setAutoShutdown('never');
-    speedSample.current = undefined; setTransferSpeed(null); progressCounts.current = undefined;
+    setConnectionReadings([]); setWifiDialogOpen(false); setRefreshError(''); setConnectionEvents([]); setDiagnosticNotice('');
+    setWorkspace(undefined); setCapabilities(undefined); setCommands(undefined); setDeviceStatus(undefined); setFirmware(undefined); setOtaProgress(null); setError(''); setNotice('');
+    const savedPreferences = readDeviceControlPreferences(deviceId);
+    autoShutdownTouched.current = savedPreferences.autoShutdownInterval !== undefined;
+    setAutoShutdown(savedPreferences.autoShutdownInterval ?? DEFAULT_AUTO_SHUTDOWN_INTERVAL);
+    setRecordingSegment(String(savedPreferences.recordingSegmentMinutes ?? DEFAULT_RECORDING_SEGMENT_MINUTES));
+    speedSample.current = undefined; setTransferSpeed(null); progressCounts.current = undefined; lastProgressSample.current = undefined; syncedCount.current = undefined; activeTransferRef.current = false;
+    displayTransferRef.current = null; fastPollUntil.current = 0; setDisplayTransfer(null);
     bleManualDisconnect.current = false;
     if (!deviceId) return;
     void load(deviceId);
@@ -227,20 +258,27 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
       const options: BleConnectOptions = { ...(bleIdentity.current.id ? { deviceId: bleIdentity.current.id } : {}), ...(bleIdentity.current.name ? { deviceName: bleIdentity.current.name } : {}), skipTimeSync: true, silent: true, allowPrompt: false };
       void connectBle(options).catch(() => undefined);
     }
-    const progressTimer = globalThis.setInterval(() => void loadProgress(deviceId), 250);
+    let progressTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
+    let stopped = false;
+    const scheduleProgress = (): void => {
+      progressTimer = globalThis.setTimeout(() => {
+        void loadProgress(deviceId).finally(() => { if (!stopped) scheduleProgress(); });
+      }, activeTransferRef.current ? 200 : 1_000);
+    };
+    scheduleProgress();
     const listTimer = globalThis.setInterval(() => void load(deviceId, true), 15_000);
-    return () => { ++loadSequence.current; bleManualDisconnect.current = true; if (bleReconnectTimer.current) { globalThis.clearTimeout(bleReconnectTimer.current); bleReconnectTimer.current = undefined; } globalThis.clearInterval(progressTimer); globalThis.clearInterval(listTimer); void bleSession.current?.close(); bleSession.current = undefined; };
+    return () => { stopped = true; ++loadSequence.current; if (progressTimer !== undefined) globalThis.clearTimeout(progressTimer); if (quietLoadTimer.current !== undefined) { globalThis.clearTimeout(quietLoadTimer.current); quietLoadTimer.current = undefined; } bleManualDisconnect.current = true; if (bleReconnectTimer.current) { globalThis.clearTimeout(bleReconnectTimer.current); bleReconnectTimer.current = undefined; } globalThis.clearInterval(listTimer); void bleSession.current?.close(); bleSession.current = undefined; };
   }, [deviceId]);
 
   useEffect(() => {
-    if (!wifiEditorOpen || bleSession.current || busy) return;
+    if (!wifiDialogOpen || bleSession.current || busy) return;
     const options: BleConnectOptions = bleDevice.current
       ? { device: bleDevice.current }
       : { ...(bleIdentity.current.id ? { deviceId: bleIdentity.current.id } : {}), ...(bleIdentity.current.name ? { deviceName: bleIdentity.current.name } : {}) };
     if (!options.device && !options.deviceId && !options.deviceName) return;
     bleManualDisconnect.current = false;
     void connectBle({ ...options, skipTimeSync: true, silent: true, allowPrompt: false }).catch(() => undefined);
-  }, [wifiEditorOpen]);
+  }, [wifiDialogOpen]);
 
   // After binding, the detail page may not have a saved handle yet. The
   // device was just granted to this origin, so getDevices() can reconnect by
@@ -248,11 +286,11 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
   useEffect(() => {
     if (!deviceId || !canEdit || busy || bleConnected || bleSession.current || bleConnecting.current || bleManualDisconnect.current) return;
     if (bleIdentity.current.id || bleIdentity.current.name) return;
-    const name = String(workspace?.device?.display_name ?? workspace?.device?.model ?? items.find((device) => String(device.id) === deviceId)?.display_name ?? '').trim();
+    const name = String(deviceStatus?.device.display_name ?? deviceStatus?.device.model ?? '').trim();
     if (!name || bleNameAutoAttempt.current === `${deviceId}:${name}`) return;
     bleNameAutoAttempt.current = `${deviceId}:${name}`;
     void connectBle({ deviceName: name, skipTimeSync: true, silent: true, allowPrompt: false }).catch(() => undefined);
-  }, [deviceId, workspace?.device?.display_name, workspace?.device?.model, busy, bleConnected]);
+  }, [deviceId, deviceStatus?.device.display_name, deviceStatus?.device.model, busy, bleConnected]);
 
   useEffect(() => {
     if (!deviceId || !canEdit || !workspace?.device?.online || deviceStatus === undefined || deviceStatus.status || statusRefreshAttempt.current === deviceId) return;
@@ -284,7 +322,7 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
   useEffect(() => {
     if (autoShutdownTouched.current) return;
     const interval = deviceStatus?.auto_shutdown?.interval;
-    if (interval && ['never', '15min', '30min', '1h', '5h'].includes(interval)) setAutoShutdown(interval);
+    if (isAutoShutdownInterval(interval)) setAutoShutdown(interval);
   }, [deviceStatus?.auto_shutdown?.interval]);
 
   useEffect(() => {
@@ -300,14 +338,8 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
     speedSample.current = { at, bytes };
   }, [workspace]);
 
-  const chooseDevice = (next: string): void => {
-    setDeviceId(next);
-    const url = new URL(globalThis.location.href); url.searchParams.set('device', next);
-    globalThis.history.replaceState({ view: 'devices', deviceId: next }, '', url);
-  };
-
   const beginEdit = (): void => { setDisplayName(String(current?.display_name ?? '')); setEditing(true); };
-  const saveName = (): void => { void run('rename', () => api(`/devices/${encodeURIComponent(deviceId)}`, { method: 'PATCH', body: JSON.stringify({ display_name: displayName.trim() || null, reason: 'Administrator updated device display name' }) }), t('Device name updated.')).then(() => setEditing(false)); };
+  const saveName = (): void => { void run('rename', () => api(`/devices/${encodeURIComponent(deviceId)}`, { method: 'PATCH', body: JSON.stringify({ display_name: displayName.trim() || null, reason: 'Administrator updated device display name' }) }), 'Device name updated.').then(() => setEditing(false)); };
 
   const run = async (key: string, operation: () => Promise<unknown>, success: string): Promise<void> => {
     if (busyRef.current && busyRef.current !== 'loading') return;
@@ -323,7 +355,7 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
   const toggleAttention = (): void => {
     const muted = !attentionMuted;
     if (!globalThis.confirm(t(muted ? 'Mute attention for this device? It will no longer count as offline in Overview.' : 'Unmute attention for this device?'))) return;
-    void run('attention', () => api(`/devices/${encodeURIComponent(deviceId)}/attention`, { method: 'POST', body: JSON.stringify({ muted, reason: muted ? 'Administrator muted device attention' : 'Administrator unmuted device attention' }) }), t(muted ? 'Device attention muted.' : 'Device attention unmuted.'));
+    void run('attention', () => api(`/devices/${encodeURIComponent(deviceId)}/attention`, { method: 'POST', body: JSON.stringify({ muted, reason: muted ? 'Administrator muted device attention' : 'Administrator unmuted device attention' }) }), muted ? 'Device attention muted.' : 'Device attention unmuted.');
   };
 
   const reportBleStatus = async (session: BoundDeviceMaintenance, serialNumber: string, status = session.status): Promise<void> => {
@@ -332,7 +364,7 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
   };
   function scheduleBleReconnect(): void {
     if (bleManualDisconnect.current || bleReconnectTimer.current) return;
-    if (bleReconnectAttempts.current >= 6) { setDiagnosticNotice(t('Bluetooth reconnection failed. Open Wi-Fi configuration to reconnect.')); return; }
+    if (bleReconnectAttempts.current >= 6) { setDiagnosticNotice('Automatic Bluetooth reconnection stopped. Keep the device awake and nearby, close other apps using it, then select Connect BLE to try again.'); return; }
     const options: BleConnectOptions = bleDevice.current
       ? { device: bleDevice.current }
       : { ...(bleIdentity.current.id ? { deviceId: bleIdentity.current.id } : {}), ...(bleIdentity.current.name ? { deviceName: bleIdentity.current.name } : {}) };
@@ -382,7 +414,7 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
           if (maintenance && bleSession.current === maintenance) {
             bleSession.current = undefined; setBleConnected(false); setBleInfo(undefined); setNotice('');
             void maintenance.close().catch(() => undefined);
-            if (!bleManualDisconnect.current) { setDiagnosticNotice(t('The Bluetooth connection ended. Reconnecting…')); scheduleBleReconnect(); }
+            if (!bleManualDisconnect.current) { setDiagnosticNotice('The Bluetooth connection ended. Reconnecting…'); scheduleBleReconnect(); }
           }
         },
       });
@@ -415,7 +447,7 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
       finally { setBusy(''); }
       return;
     }
-    await run('ble-connect', async () => { await establishBle(options); }, t('Bluetooth maintenance connection established.'));
+    await run('ble-connect', async () => { await establishBle(options); }, 'Bluetooth maintenance connection established.');
   }
 
   const disconnectBle = async (): Promise<void> => {
@@ -423,7 +455,7 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
     if (bleReconnectTimer.current) { globalThis.clearTimeout(bleReconnectTimer.current); bleReconnectTimer.current = undefined; }
     bleReconnectAttempts.current = 0;
     await bleSession.current?.close();
-    bleSession.current = undefined; bleDevice.current = undefined; setBleConnected(false); setBleInfo(undefined); setDiagnosticNotice(''); setNotice(t('Bluetooth maintenance connection closed.'));
+    bleSession.current = undefined; bleDevice.current = undefined; setBleConnected(false); setBleInfo(undefined); setDiagnosticNotice(''); setNotice('Bluetooth maintenance connection closed.');
   };
 
   const toggleBle = async (): Promise<void> => {
@@ -438,7 +470,17 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
     await connectBle({ ...options, skipTimeSync: known, allowPrompt: true });
   };
 
+  const rememberControlPreference = (targetDeviceId: string, control: DeviceControl): void => {
+    if (targetDeviceId !== selectedDevice.current) return;
+    if (control.kind === 'auto_shutdown') {
+      saveDeviceControlPreferences(targetDeviceId, { autoShutdownInterval: control.interval });
+    } else if (control.kind === 'recording' && control.action === 'start') {
+      saveDeviceControlPreferences(targetDeviceId, { recordingSegmentMinutes: control.maxDurationMinutes ?? 0 });
+    }
+  };
+
   const runControl = async (control: DeviceControl, success: string): Promise<void> => run(`control:${control.kind}`, async () => {
+    const targetDeviceId = deviceId;
     const recording = control.kind === 'recording' || control.kind === 'recording_mode';
     const controller = new AbortController();
     if (recording) { recordingControlAbort.current?.abort(); recordingControlAbort.current = controller; }
@@ -446,41 +488,68 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
       const session = bleSession.current;
       if (session) {
         try {
-          const status = await session.control(control); const serialNumber = String(workspace?.device.sn ?? current?.sn ?? '');
+          const status = await session.control(control);
+          rememberControlPreference(targetDeviceId, control);
+          const serialNumber = session.info.serialNumber;
           if (serialNumber && control.kind !== 'power' && control.kind !== 'factory_reset') await reportBleStatus(session, serialNumber, status);
           return status;
-        } catch (cause) { clearDisconnectedBleSession(cause); throw cause; }
+        } catch (cause) {
+          clearDisconnectedBleSession(cause);
+          // A stop can fail to be acknowledged even though the device stopped.
+          // When the server also reaches the device, let the reviewed server path
+          // settle the command instead of reporting a stop that took effect.
+          const settleOverServer = control.kind === 'recording' && control.action === 'stop' && wsConnected && !controller.signal.aborted;
+          if (!settleOverServer) throw cause;
+          globalThis.console?.warn?.('Bluetooth stop reply was disrupted; settling over the server path', cause);
+        }
       }
-      if (current?.online !== true) throw new Error(t('Connect the device through WebSocket or BLE before sending controls.'));
+      if (!wsConnected) throw new Error('Connect the device through WebSocket or BLE before sending controls.');
       const command = await api<RecordingControlCommand>(`/devices/${encodeURIComponent(deviceId)}/control`, { method: 'POST', headers: { 'idempotency-key': randomUuidV4() }, body: JSON.stringify({ control, reason: 'Administrator requested reviewed device control' }) });
-      if (recording) {
-        await waitForRecordingCommand(command, (id) => api<RecordingControlCommand>(`/commands/${encodeURIComponent(id)}`, { signal: controller.signal }), controller.signal);
-        // The acknowledgement is followed by a fresh gateway status query.
-        await api(`/devices/${encodeURIComponent(deviceId)}/status/refresh`, { method: 'POST', body: '{}' }).catch(() => undefined);
+      if (recording || control.kind === 'auto_shutdown') {
+        await waitForRecordingCommand(command, (id) => api<RecordingControlCommand>(`/commands/${encodeURIComponent(id)}`, { signal: controller.signal }), controller.signal, control.kind === 'auto_shutdown' ? { pendingErrorCode: 'DEVICE_COMMAND_PENDING' } : undefined);
+        if (recording) {
+          // The acknowledgement is followed by a fresh gateway status query.
+          await api(`/devices/${encodeURIComponent(deviceId)}/status/refresh`, { method: 'POST', body: '{}' }).catch(() => undefined);
+        }
       }
+      rememberControlPreference(targetDeviceId, control);
       return command;
     } catch (cause) {
+      const message = errorMessage(cause);
+      globalThis.console?.warn?.('Device control failed', control, cause);
+      if (control.kind === 'auto_shutdown' && message === 'DEVICE_COMMAND_PENDING') throw new Error('The device did not confirm the setting in time.');
       if (recording && !controller.signal.aborted) {
         const result = cause && typeof cause === 'object' && 'result' in cause ? Number(cause.result) : null;
         const code = result === null ? errorMessage(cause) : `DEVICE_RESULT_${result.toString(16).padStart(2, '0').toUpperCase()}`;
-        throw new Error(t(recordingResultMessage(code, control.kind === 'recording_mode')));
+        throw new Error(recordingResultMessage(code, control.kind === 'recording_mode'));
       }
       throw cause;
     }
   }, success);
-  const configureWifiOperation = async (): Promise<void> => {
-    const session = bleSession.current; if (!session) throw new Error(t('Connect with BLE before using nearby maintenance.'));
-    if (!wifiSsid.trim()) throw new Error(t('Wi-Fi SSID is required.'));
-    const settings = await api<{ preferred_device_ws_url: string }>('/settings/device-access');
-    let target: URL;
-    try { target = new URL(settings.preferred_device_ws_url); } catch { throw new Error(t('Enter a valid ws:// or wss:// server URL.')); }
-    if (!['ws:', 'wss:'].includes(target.protocol)) throw new Error(t('Enter a valid ws:// or wss:// server URL.'));
+  const configureWifiOperation = async (wifi: WifiSettings): Promise<void> => {
+    const session = bleSession.current; if (!session) throw new Error('Connect with BLE before using nearby maintenance.');
+    connectionStep('prepare_network');
+    const progressPath = '/devices/' + encodeURIComponent(deviceId) + '/recording-progress';
+    const [settings, before] = await Promise.all([
+      api<{ preferred_device_ws_url: string }>('/settings/device-access'),
+      api<SyncProgress>(progressPath),
+    ]);
     try {
-      await connectDeviceNetwork({ session, wifi: { ssid: wifiSsid.trim(), password: wifiPassword, encryption: wifiEncryption }, serverUrl: target.toString(), onStatus: (status) => reportBleStatus(session, String(bleInfo?.serialNumber ?? current?.sn ?? ''), status), onComplete: () => { setWifiPassword(''); setWifiEditorOpen(false); }, onStage: connectionStep, confirmOnline: async () => (await api<{ online: boolean }>(`/devices/${encodeURIComponent(deviceId)}`)).online === true });
+      await connectDeviceNetwork({
+        session,
+        wifi,
+        serverUrl: settings.preferred_device_ws_url,
+        onStatus: (status) => reportBleStatus(session, session.info.serialNumber, status),
+        onStage: connectionStep,
+        confirmOnline: async (check) => {
+          const { device } = await api<SyncProgress>(progressPath);
+          return device.online && (check === 'current' || device.connection_epoch > before.device.connection_epoch);
+        },
+      });
     }
     catch (cause) { clearDisconnectedBleSession(cause); throw cause; }
   };
-  const confirmWifi = async (): Promise<void> => {
+  const confirmWifi = async (settings: WifiSettings): Promise<void> => {
     if (busy) return;
     const known = Boolean(bleSession.current || bleDevice.current || bleIdentity.current.id || bleIdentity.current.name);
     await run('wifi-configure', async () => {
@@ -491,8 +560,8 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
           : { ...(bleIdentity.current.id ? { deviceId: bleIdentity.current.id } : {}), ...(bleIdentity.current.name ? { deviceName: bleIdentity.current.name } : {}) };
         await establishBle({ ...options, skipTimeSync: known, allowPrompt: true });
       }
-      await configureWifiOperation();
-    }, t('The server confirmed this device online. You can now sync recordings.'));
+      await configureWifiOperation(settings);
+    }, 'The server confirmed this device online. You can now sync recordings.');
   };
   const refreshDeviceStatus = async (): Promise<void> => {
     if (busy) return;
@@ -502,7 +571,7 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
       const session = bleSession.current;
       if (session) {
         const status = await session.refresh();
-        await reportBleStatus(session, String(workspace?.device.sn ?? current?.sn ?? ''), status);
+        await reportBleStatus(session, session.info.serialNumber, status);
       } else if (wsConnected) {
         await api(`/devices/${encodeURIComponent(deviceId)}/status/refresh`, { method: 'POST', body: '{}' }).catch(() => undefined);
         await new Promise((resolve) => globalThis.setTimeout(resolve, 1_000));
@@ -513,22 +582,22 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
       setError(errorMessage(cause));
     } finally { setBusy(''); }
   };
-  const checkFirmware = (): Promise<void> => run('firmware-check', async () => { const result = await api<FirmwareWorkspace>(`/devices/${encodeURIComponent(deviceId)}/firmware/latest?channel=${firmwareChannel}`); setFirmware(result); return result; }, t('Firmware information refreshed.'));
+  const checkFirmware = (): Promise<void> => run('firmware-check', async () => { const result = await api<FirmwareWorkspace>(`/devices/${encodeURIComponent(deviceId)}/firmware/latest?channel=${firmwareChannel}`); setFirmware(result); return result; }, 'Firmware information refreshed.');
   const importOfficialFirmware = (): Promise<void> => run('firmware-import', async () => {
     const hardwareVersion = String(current?.hardware_version ?? ''); if (!hardwareVersion) throw new Error('DEVICE_HARDWARE_VERSION_UNKNOWN');
     await api('/admin/firmware-packages/import-official', { method: 'POST', body: JSON.stringify({ hardware_version: hardwareVersion, channel: firmwareChannel }) });
     const result = await api<FirmwareWorkspace>(`/devices/${encodeURIComponent(deviceId)}/firmware/latest?channel=${firmwareChannel}`); setFirmware(result); return result;
-  }, t('Official firmware was imported into the local repository.'));
+  }, 'Official firmware was imported into the local repository.');
   const uploadFirmware = (): Promise<void> => run('firmware-upload', async () => {
     const hardwareVersion = String(current?.hardware_version ?? ''); if (!hardwareVersion || !uploadFile || !uploadVersion.trim()) throw new Error('FIRMWARE_UPLOAD_INCOMPLETE: Select a file and provide its version and CRC16.');
     const crc16 = Number(uploadCrc16); const maxBleChunk = Number(uploadMaxBleChunk || 0); if (!Number.isSafeInteger(crc16) || crc16 < 0 || crc16 > 65_535) throw new Error('INVALID_FIRMWARE_CRC16: CRC16 must be between 0 and 65535.');
     const query = new URLSearchParams({ hardware_version: hardwareVersion, channel: firmwareChannel, version: uploadVersion.trim(), crc16: String(crc16), max_ble_chunk: String(maxBleChunk), ...(uploadNotes.trim() ? { release_notes: uploadNotes.trim() } : {}) });
     await apiBinaryUpload(`/admin/firmware-packages/upload?${query}`, uploadFile); setUploadFile(undefined);
     const result = await api<FirmwareWorkspace>(`/devices/${encodeURIComponent(deviceId)}/firmware/latest?channel=${firmwareChannel}`); setFirmware(result); return result;
-  }, t('Firmware was uploaded to the local repository.'));
+  }, 'Firmware was uploaded to the local repository.');
   const installFirmware = (): Promise<void> => {
     const session = bleSession.current;
-    if (!session) return run('firmware-install', () => api(`/devices/${encodeURIComponent(deviceId)}/ota`, { method: 'POST', headers: { 'idempotency-key': randomUuidV4() }, body: JSON.stringify({ channel: firmwareChannel, force: firmware?.firmware.up_to_date === true, reason: 'Administrator approved official firmware OTA' }) }), t('Firmware update started. Keep the device online and powered.'));
+    if (!session) return run('firmware-install', () => api(`/devices/${encodeURIComponent(deviceId)}/ota`, { method: 'POST', headers: { 'idempotency-key': randomUuidV4() }, body: JSON.stringify({ channel: firmwareChannel, force: firmware?.firmware.up_to_date === true, reason: 'Administrator approved official firmware OTA' }) }), 'Firmware update started. Keep the device online and powered.');
     return run('firmware-install', async () => {
       setOtaProgress(0);
       try {
@@ -539,26 +608,21 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
         await session.installFirmware({ version, size, crc16, content, force: firmware?.firmware.up_to_date === true, maxChunkSize: advertisedChunk > 0 ? Math.min(180, advertisedChunk) : 180 }, setOtaProgress);
         await session.close().catch(() => undefined); bleSession.current = undefined; setBleConnected(false);
       } finally { setOtaProgress(null); }
-    }, t('Firmware was verified through BLE and the device is restarting.'));
+    }, 'Firmware was verified through BLE and the device is restarting.');
   };
 
-  if (items.length === 0 && !deviceId) return <div className="empty-state"><div className="empty-orbit"><Icon name="device" size={24}/></div><h3>{t('No bound devices')}</h3><p>{t('Bind a device to start monitoring its connection and recording synchronization.')}</p></div>;
   const summary = workspace?.summary;
-  const current = workspace?.device ?? items.find((device) => String(device.id) === deviceId);
+  const current = deviceStatus?.device;
+  const deviceName = displayDemoName(deviceId, String(current?.display_name ?? current?.sn ?? t('Unnamed resource')), t);
   const attentionMuted = typeof current?.attention_muted_at === 'string' && current.attention_muted_at.length > 0;
-  const recordingPageSize = 10;
-  const recordingPageCount = Math.max(1, Math.ceil((workspace?.files.length ?? 0) / recordingPageSize));
-  const currentRecordingPage = Math.min(recordingPage, recordingPageCount - 1);
-  const visibleFiles = workspace?.files.slice(currentRecordingPage * recordingPageSize, (currentRecordingPage + 1) * recordingPageSize) ?? [];
-  const optionDevices = currentDeviceOptions(items, current);
-  const deviceOptions = optionDevices.map((device) => ({ value: String(device.id), label: String(device.display_name ?? device.sn ?? t('Unnamed resource')), description: [device.display_name ? device.sn : null, device.model, device.manufacturer].filter(Boolean).map(String).join(' · '), meta: t(device.online ? 'Server online' : 'Server offline') }));
-  const connection = deviceConnectionState(current?.online, bleConnected, deviceStatus?.status?.wifi_state);
+  const connection = deviceConnectionState(workspace?.device.online ?? current?.online, bleConnected, deviceStatus?.status?.wifi_state);
   const counts = recordingSyncCounts(summary);
   const wsConnected = connection.canSync;
   const controlConnected = connection.canControl;
   const controlDisabled = !controlConnected || Boolean(busy);
-  const latestSyncStatus = String(workspace?.latest_command?.status ?? '');
-  const syncActive = ['queued', 'dispatched', 'running'].includes(latestSyncStatus);
+  const connectingBle = busy === 'ble-connect';
+  const latestCommands = collectionOf(commands);
+  const latestSync = latestCommands.find((command) => command.type === 'recording.sync');
 
   const status = deviceStatus?.status;
   const storageUsedKb = status?.storage_total_kb !== null && status?.storage_total_kb !== undefined && status.storage_free_kb !== null && status.storage_free_kb !== undefined ? Math.max(0, status.storage_total_kb - status.storage_free_kb) : null;
@@ -580,8 +644,8 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
   const changeRecordingMode = (mode: 'smart_capture' | 'lookback'): void => {
     try {
       if (!status) throw new Error('RECORDING_SETTINGS_UNAVAILABLE');
-      void runControl(recordingModeControl(mode, status), t('Recording mode updated.'));
-    } catch (cause) { setError(t(recordingResultMessage(errorMessage(cause)))); }
+      void runControl(recordingModeControl(mode, status), 'Recording mode updated.');
+    } catch (cause) { setError(recordingResultMessage(errorMessage(cause))); }
   };
   const batteryPercent = percentage(status?.battery_percent);
   const storageUsedPercent = status?.storage_total_kb && storageUsedKb !== null ? percentage(storageUsedKb / status.storage_total_kb * 100) : null;
@@ -595,26 +659,44 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
   const batteryState = status?.battery_state;
   const batteryTone = batteryState === 'charging' ? 'charging' : batteryState === 'full' ? 'full' : batteryState === 'low' ? 'low' : batteryState ? 'normal' : 'unknown';
   const batteryStateLabel = batteryState === 'charging' ? t('Charging') : batteryState === 'full' ? t('Fully charged') : batteryState === 'low' ? t('Low battery') : batteryState === 'normal' ? t('Discharging') : '—';
-  const activeBytes = activeTransfer?.transferred_bytes ?? 0;
-  const currentFilePercent = activeTransfer && activeTransfer.transferred_bytes !== null && activeTransfer.expected_size > 0 ? percentage(activeBytes / activeTransfer.expected_size * 100) : null;
+  const activeBytes = displayTransfer?.transferred_bytes ?? 0;
+  const currentFilePercent = displayTransfer && displayTransfer.transferred_bytes !== null && displayTransfer.expected_size > 0 ? percentage(activeBytes / displayTransfer.expected_size * 100) : null;
   const roundTotal = summary?.round_total ?? 0;
   const roundCompleted = summary?.round_completed ?? 0;
   const waitingFiles = (summary?.pending ?? 0) + (summary?.syncing ?? 0) + (summary?.failed ?? 0);
+  const selectedSync = workspace?.sync_mode === 'selected';
+  const waitingSelected = selectedSync && roundCompleted < roundTotal;
+  const syncActive = Boolean(activeTransfer) || (selectedSync ? waitingSelected : ['queued', 'dispatched', 'running'].includes(String(latestSync?.status ?? '')));
+  const sendingSync = busy === 'sync' || busy === 'sync-selected';
+  const storagePaused = wsConnected && !activeTransfer && (selectedSync ? waitingSelected : waitingFiles > 0) ? storageBlocked : undefined;
   const overallPercent = summary
     ? roundTotal > 0
       ? percentage(roundCompleted / roundTotal * 100)
       : waitingFiles > 0 ? 0 : summary.total > 0 ? 100 : null
     : null;
 
-  const syncFile = (file: SyncFile): void => {
-    if (file.status === 'failed') {
-      void run(`retry:${file.id}`, () => api(`/recordings/${encodeURIComponent(file.id)}/retry`, { method: 'POST', body: JSON.stringify({ reason: 'Administrator retried recording synchronization' }) }), t('Recording retry requested.'));
-      return;
-    }
-    void run('sync', () => api(`/devices/${encodeURIComponent(deviceId)}/sync`, { method: 'POST', headers: { 'idempotency-key': randomUuidV4() }, body: '{}' }), t('Device synchronization requested.'));
+  const syncRecordings = (): void => {
+    void run('sync', () => api(`/devices/${encodeURIComponent(deviceId)}/sync`, { method: 'POST', headers: { 'idempotency-key': randomUuidV4() }, body: JSON.stringify({ mode: 'all' }) }), '');
   };
-  const requestDeleteFile = (file: SyncFile): void => {
-    if (!canRelease) return;
+  const setAutomaticSync = (enabled: boolean): void => {
+    void run('sync-preferences', () => api(`/devices/${encodeURIComponent(deviceId)}/recording-sync/preferences`, {
+      method: 'PATCH', body: JSON.stringify({ automatic_sync: enabled }),
+    }), '');
+  };
+  const syncSelectedRecordings = async (fileIds: string[]): Promise<void> => {
+    busyRef.current = 'sync-selected';
+    setBusy('sync-selected');
+    setError('');
+    setNotice('');
+    try {
+      await api(`/devices/${encodeURIComponent(deviceId)}/recording-sync/selected`, { method: 'POST', body: JSON.stringify({ file_ids: fileIds }) });
+      await load(deviceId, true);
+    } finally {
+      if (deviceId === selectedDevice.current) { busyRef.current = ''; setBusy(''); }
+    }
+  };
+  const requestDeleteFile = (file: RecordingEntry): void => {
+    if (!canRelease || file.device_id !== deviceId) return;
     setDeleteFileTarget(file);
     setDeleteFileReason('');
     setDeleteFileError('');
@@ -631,7 +713,7 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
       await api(`/files/${encodeURIComponent(file.id)}`, { method: 'DELETE', body: JSON.stringify({ reason, resource_version: preview.resource_version, confirmation_token: preview.confirmation_token }) });
       setDeleteFileTarget(null);
       setDeleteFileReason('');
-      setNotice(t('Recording object deleted. The original on the device was not deleted.'));
+      setNotice('Recording object deleted. The original on the device was not deleted.');
       await load(deviceId, true);
       onDevicesRefresh();
     } catch (cause) {
@@ -641,11 +723,43 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
     }
   };
 
+  const lastSeen = workspace?.device.last_seen_at ?? current?.last_seen_at;
+  const lastConnectionEvent = connectionEvents.at(-1);
+  const pageHref = (destination: DevicePage): string => devicePageUrl(location.href, deviceId, destination).href;
+  const followPage = (event: MouseEvent<HTMLAnchorElement>, destination: DevicePage): void => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    onSelectPage(destination);
+  };
+
   const diagnostics = connectionEvents.length ? <section className="connection-diagnostics" aria-label={t('Connection diagnostics')} aria-live="polite">
-      <header><h3>{t('Connection diagnostics')}</h3><Button kind="ghost" onClick={() => { const report = JSON.stringify(connectionReport(deviceId, typeof current?.firmware_version === 'string' ? current.firmware_version : null, connectionEvents, connectionReadings), null, 2); const url = URL.createObjectURL(new Blob([report], { type: 'application/json' })); const link = document.createElement('a'); link.href = url; link.download = 'voicecan-connection-diagnostics.json'; link.click(); globalThis.setTimeout(() => URL.revokeObjectURL(url), 1000); setDiagnosticNotice(t('Diagnostics downloaded without passwords or device credentials.')); }}>{t('Download diagnostics')}</Button></header>
-      <ol>{connectionEvents.map((event, index) => <li key={index} data-state={event.state}><span>{t(event.state === 'done' ? 'Completed' : event.state === 'failed' ? 'Failed' : 'In progress')}</span><div><strong>{t(stageLabels[event.stage])}</strong>{event.state === 'running' ? <p>{t(event.stage === 'select_device' ? 'Select your device in the browser Bluetooth chooser.' : event.stage === 'wait_server' ? 'Waiting up to 60 seconds for this server to receive the device connection.' : 'Keep this page open while this step completes.')}</p> : null}{event.code ? <div role="alert"><p>{t(connectionAdvice(event.code))}</p><code>{event.stage} · {event.code}</code></div> : null}</div><time>{new Date(event.at).toLocaleTimeString()}</time></li>)}</ol>
-      {diagnosticNotice ? <p role="status">{diagnosticNotice}</p> : null}
+      <header><h3>{t('Last connection attempt')}</h3><Button kind="ghost" onClick={() => { const report = JSON.stringify(connectionReport(deviceId, typeof current?.firmware_version === 'string' ? current.firmware_version : null, connectionEvents, connectionReadings), null, 2); const url = URL.createObjectURL(new Blob([report], { type: 'application/json' })); const link = document.createElement('a'); link.href = url; link.download = 'voicecan-connection-diagnostics.json'; link.click(); globalThis.setTimeout(() => URL.revokeObjectURL(url), 1000); setDiagnosticNotice('Diagnostics downloaded without passwords or device credentials.'); }}>{t('Download diagnostics')}</Button></header>
+      <ol>{connectionEvents.map((event, index) => <li key={index} data-state={event.state}><span>{t(event.state === 'done' ? 'Completed' : event.state === 'failed' ? 'Failed' : 'In progress')}</span><div><strong>{t(stageLabels[event.stage])}</strong>{event.state === 'running' ? <p>{t(event.stage === 'select_device' ? 'Select your device in the browser Bluetooth chooser.' : event.stage === 'wait_server' ? 'Waiting up to 60 seconds for this server to receive the device connection.' : 'Keep this page open while this step completes.')}</p> : null}{event.code ? <div role="alert"><p>{t(connectionAdvice(event.code))}</p><code>{event.stage} · {event.code}</code></div> : null}</div><time>{new Date(event.at).toLocaleTimeString(locale, { hour12: false })}</time></li>)}</ol>
+      {diagnosticNotice ? <p role="status">{t(diagnosticNotice)}</p> : null}
     </section> : null;
+
+  // Progress polling re-renders this component several times a second. Keep the
+  // recording table out of that path so its rows and scroll position stay put.
+  const libraryCallbacks = useRef({ deleteFile: requestDeleteFile, syncSelected: syncSelectedRecordings });
+  libraryCallbacks.current = { deleteFile: requestDeleteFile, syncSelected: syncSelectedRecordings };
+  const onDeleteFile = useCallback((file: RecordingEntry) => libraryCallbacks.current.deleteFile(file), []);
+  const onSyncSelectedFiles = useCallback((ids: string[]) => libraryCallbacks.current.syncSelected(ids), []);
+  const syncToggleNode = useMemo(() => (canSync ? <label className="recording-sync-toggle is-inline" title={t(selectedSync ? 'New recordings stay pending until you choose Sync selected.' : 'Pending recordings upload automatically when the device is online.')}>
+      <strong>{t('Automatic sync')}</strong>
+      <input type="checkbox" role="switch" aria-label={t('Automatic sync')} checked={!selectedSync} disabled={Boolean(busy)} onChange={(event) => setAutomaticSync(event.currentTarget.checked)}/>
+    </label> : undefined), [canSync, selectedSync, busy, t]);
+  const syncAllNode = useMemo(() => (canSync && !selectedSync ? <Button type="button" kind="secondary" disabled={!wsConnected || syncActive || Boolean(busy) || Boolean(storagePaused)}
+      onClick={syncRecordings}>{t('Sync all')}</Button> : undefined), [canSync, selectedSync, wsConnected, syncActive, busy, storagePaused, t]);
+  const libraryRefreshVersion = [summary?.total, counts.pending, counts.syncing, counts.synced, counts.failed].join(':');
+  const selectionLocked = !wsConnected || Boolean(activeTransfer) || Boolean(busy);
+  const libraryNode = useMemo(() => <RecordingLibrary deviceId={deviceId} t={t} locale={locale} canSync={canSync}
+      syncToggle={syncToggleNode}
+      refreshVersion={libraryRefreshVersion}
+      onDelete={canRelease ? onDeleteFile : undefined}
+      onSyncSelected={canSync && workspace?.sync_mode ? onSyncSelectedFiles : undefined}
+      selectionDisabled={selectionLocked}
+      actions={syncAllNode}/>,
+    [deviceId, t, locale, canSync, canRelease, workspace?.sync_mode, selectionLocked, onDeleteFile, onSyncSelectedFiles, syncToggleNode, syncAllNode, libraryRefreshVersion]);
 
   return <div className="device-workspace">
     <section className="device-workspace-toolbar">
@@ -654,17 +768,16 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
         <Button kind="secondary" disabled={Boolean(busy)} onClick={saveName}>{t('Save')}</Button>
         <Button kind="secondary" onClick={() => setEditing(false)}>{t('Cancel')}</Button>
       </div> : <div className="device-name-heading">
-        <h2>{String(current?.display_name ?? current?.sn ?? t('Unnamed resource'))}</h2>
+        {page === 'details' ? <h2>{deviceName}</h2> : <h2><a className="device-name-link" href={pageHref('details')} onClick={(event) => followPage(event, 'details')}>{deviceName}</a></h2>}
         {attentionMuted ? <span className="status-pill status-warning">{t('Attention muted')}</span> : null}
         {canEdit ? <button type="button" className="icon-button" aria-label={t('Edit device name')} title={t('Edit device name')} onClick={beginEdit}><Icon name="edit" size={16}/></button> : null}
       </div>}
     </section>
-    {refreshError ? <div className="inline-alert inline-alert-error" role="alert">{refreshError}</div> : null}
-    {error ? <div className="inline-alert inline-alert-error" role="alert">{error}</div> : null}
-    {notice ? <div className="inline-alert inline-alert-success" role="status">{notice}</div> : null}
-    <section className="device-status-card device-status-live">
+    {refreshError ? <div className="inline-alert inline-alert-error" role="alert">{t(errorCopy(refreshError))}</div> : null}
+    {error ? <Toast message={t(errorCopy(error))} tone="error" onDismiss={() => setError('')}/> : notice ? <Toast message={t(notice)} tone="success" onDismiss={() => setNotice('')}/> : null}
+    {page === 'details' ? <section className="device-status-card device-status-live">
       <header>
-        <div><p className="eyebrow">{t('Live device status')}</p><h3>{t('Device status')}</h3></div>
+        <div><h3>{t('Device status')}</h3></div>
         <div className="device-status-header-actions">
           <span className={`status-pill ${bleConnected ? 'status-ready' : 'status-neutral'}`}>{bleConnected ? t('BLE connected') : !status ? t('Not read yet') : t(status.source === 'ble' ? 'Last read by BLE' : 'Last read through server')}</span>
           <Button kind="secondary" icon="refresh" disabled={Boolean(busy)} onClick={() => void refreshDeviceStatus()}>{busy === 'status-refresh' ? t('Refreshing…') : t('Refresh')}</Button>
@@ -686,52 +799,81 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
             </article>
           </div>
           <dl className="device-protocol-status">
-            <div><dt><Icon name="device"/>{t('Bluetooth name')}</dt><dd>{String(current?.display_name ?? statusModel ?? statusSn ?? '—')}</dd></div>
+            <div><dt><Icon name="device"/>{t('Bluetooth name')}</dt><dd>{displayDemoName(deviceId, String(current?.display_name ?? statusModel ?? statusSn ?? '—'), t)}</dd></div>
             <div><dt><Icon name="code"/>{t('Serial number')}</dt><dd><code>{String(statusSn ?? '—')}</code></dd></div>
             <div><dt><Icon name="server"/>{t('Firmware')}</dt><dd>{String(statusFirmware ?? '—')}</dd></div>
-            <div><dt><Icon name="server"/>{t('Hardware')}</dt><dd>{String(statusHardware ?? statusModel ?? '—')}</dd></div>
-            <div><dt><Icon name="pulse"/>{t('Connection')}</dt><dd className={`device-connection ${wsConnected ? 'is-online' : 'is-offline'}`}>{wsConnected ? t('Online') : t('Offline')}{!wsConnected && current?.last_seen_at ? <small>{t('Last seen')} {formatLocalDateTime(current.last_seen_at)}</small> : null}</dd></div>
+            <div><dt><Icon name="server"/>{t('Hardware')}</dt><dd>{displayDemoName(deviceId, String(statusHardware ?? statusModel ?? '—'), t)}</dd></div>
+            <div><dt><Icon name="pulse"/>{t('Connection')}</dt><dd className={`device-connection ${wsConnected ? 'is-online' : 'is-offline'}`}>{wsConnected ? t('Online') : t('Offline')}{!wsConnected && lastSeen ? <small>{t('Last seen')} {formatLocalDateTime(lastSeen, locale)}</small> : null}</dd></div>
             <div><dt><Icon name="wifi"/>Wi-Fi</dt><dd>{connection.wifi === 'unknown' ? t('Not read yet') : wifiConnected ? t('Connected') : t('Disconnected')}</dd></div>
           </dl>
         </div>
         <aside className="device-control-stack">
           <header><span className="device-vital-icon"><Icon name="pulse" size={20}/></span><div><strong>{t('Device controls')}</strong><small>{controlConnected ? t('Connection ready') : t('Connection required')}</small></div></header>
           {!canSync ? <div className="device-control-actions device-control-actions-compact" title={t('Read-only access: changes and credential creation are disabled.')}>{['Connect BLE', 'Enable USB', 'Apply auto shutdown', 'Restart', 'Shut down', 'Configure Wi-Fi', 'Reset configuration'].map((label) => <Button key={label} kind="secondary" disabled>{t(label)}</Button>)}</div> : null}
-          {canEdit ? <div className="device-control-actions device-control-actions-compact"><Button kind="secondary" disabled={controlDisabled} onClick={() => void runControl({ kind: 'usb', enabled: !(status?.usb_state === 1 || status?.usb_state === 2) }, status?.usb_state === 1 || status?.usb_state === 2 ? t('USB mode disabled.') : t('USB mode enabled.'))}>{status?.usb_state === 1 || status?.usb_state === 2 ? t('Disable USB') : t('Enable USB')}</Button><Button kind="secondary" disabled={Boolean(busy)} onClick={toggleAttention}>{attentionMuted ? t('Unmute attention') : t('Mute attention')}</Button></div> : null}
-          {canEdit ? <div className="device-control-actions device-auto-shutdown-actions"><Select ariaLabel={t('Auto shutdown')} value={autoShutdown} onChange={(value) => { autoShutdownTouched.current = true; setAutoShutdown(value); }} options={[['never', 'Never'], ['15min', '15 minutes'], ['30min', '30 minutes'], ['1h', '1 hour'], ['5h', '5 hours']].map(([value, label]) => ({ value: value!, label: t(label!) }))}/><Button kind="secondary" disabled={controlDisabled} onClick={() => { autoShutdownTouched.current = true; void runControl({ kind: 'auto_shutdown', interval: autoShutdown as 'never' | '15min' | '30min' | '1h' | '5h' }, t('Auto shutdown setting updated.')); }}>{t('Apply auto shutdown')}</Button></div> : null}
-          {canEdit ? <div className="device-control-actions device-control-actions-compact"><Button kind="secondary" disabled={controlDisabled} onClick={() => { if (globalThis.confirm(t('Restart this device now?'))) void runControl({ kind: 'power', action: 'reboot' }, t('Restart requested.')); }}>{t('Restart')}</Button><Button kind="danger" disabled={controlDisabled} onClick={() => { if (globalThis.confirm(t('Shut down this device now?'))) void runControl({ kind: 'power', action: 'shutdown' }, t('Shutdown requested.')); }}>{t('Shut down')}</Button><Button kind="secondary" disabled={Boolean(busy)} onClick={() => setWifiEditorOpen((open) => !open)}>{wifiEditorOpen ? t('Cancel') : t('Configure Wi-Fi')}</Button>{canRelease ? <Button kind="danger" disabled={controlDisabled} onClick={() => { if (globalThis.confirm(t('Reset device configuration? Recordings are preserved.'))) void runControl({ kind: 'factory_reset', scope: 'configuration' }, t('Configuration reset requested.')); }}>{t('Reset configuration')}</Button> : null}</div> : null}
+          {canEdit ? <div className="device-control-actions device-control-actions-compact"><Button kind="secondary" disabled={controlDisabled} onClick={() => void runControl({ kind: 'usb', enabled: !(status?.usb_state === 1 || status?.usb_state === 2) }, status?.usb_state === 1 || status?.usb_state === 2 ? 'USB mode disabled.' : 'USB mode enabled.')}>{status?.usb_state === 1 || status?.usb_state === 2 ? t('Disable USB') : t('Enable USB')}</Button><Button kind="secondary" disabled={Boolean(busy)} onClick={toggleAttention}>{attentionMuted ? t('Unmute attention') : t('Mute attention')}</Button></div> : null}
+          {canEdit ? <div className="device-control-actions device-auto-shutdown-actions"><Select ariaLabel={t('Auto shutdown')} value={autoShutdown} disabled={controlDisabled} onChange={(value) => { autoShutdownTouched.current = true; setAutoShutdown(value); }} options={[['never', 'Never'], ['15min', '15 minutes'], ['30min', '30 minutes'], ['1h', '1 hour'], ['5h', '5 hours']].map(([value, label]) => ({ value: value!, label: t(label!) }))}/><Button kind="secondary" disabled={controlDisabled} onClick={() => { autoShutdownTouched.current = true; void runControl({ kind: 'auto_shutdown', interval: autoShutdown as 'never' | '15min' | '30min' | '1h' | '5h' }, 'Auto shutdown setting updated.'); }}>{t('Apply auto shutdown')}</Button></div> : null}
+          {canEdit ? <div className="device-control-actions device-control-actions-compact"><Button kind="secondary" disabled={controlDisabled} onClick={() => { if (globalThis.confirm(t('Restart this device now?'))) void runControl({ kind: 'power', action: 'reboot' }, 'Restart requested.'); }}>{t('Restart')}</Button><Button kind="secondary" className="button-danger-hover" disabled={controlDisabled} onClick={() => { if (globalThis.confirm(t('Shut down this device now?'))) void runControl({ kind: 'power', action: 'shutdown' }, 'Shutdown requested.'); }}>{t('Shut down')}</Button><Button kind="secondary" disabled={Boolean(busy)} aria-haspopup="dialog" aria-controls={wifiDialogOpen ? 'device-wifi-dialog' : undefined} onClick={() => setWifiDialogOpen(true)}>{t('Configure Wi-Fi')}</Button>{canRelease ? <Button kind="secondary" className="button-danger-hover" disabled={controlDisabled} onClick={() => { if (globalThis.confirm(t('Reset device configuration? Recordings are preserved.'))) void runControl({ kind: 'factory_reset', scope: 'configuration' }, 'Configuration reset requested.'); }}>{t('Reset configuration')}</Button> : null}</div> : null}
           <section className="device-recording-controls" aria-label={t('Recording controls')} aria-busy={busy.startsWith('control:recording')}>
             <div className="device-recording-grid">
               <div className="device-recording-segment" title={recordingSegmentHint}>
                 <Select ariaLabel={t('Segment length')} value={recordingSegment} onChange={setRecordingSegment} options={recordingSegmentSelectOptions} disabled={recordingSegmentDisabled}/>
               </div>
-              <Button className="device-recording-action" kind={isRecording ? 'danger' : 'secondary'} disabled={recordingDisabled} title={recordingStateHint} onClick={() => void runControl(recordingPrimaryControl(isRecording ? 'stop' : isPaused ? 'resume' : 'start', Number(recordingSegment)), t('Recording control confirmed.'))}>{isRecording ? t('Stop recording') : isPaused ? t('Resume recording') : t('Start recording')}</Button>
+              <Button className={`device-recording-action${isRecording ? ' button-danger-hover' : ''}`} kind="secondary" disabled={recordingDisabled} title={recordingStateHint} onClick={() => void runControl(recordingPrimaryControl(isRecording ? 'stop' : isPaused ? 'resume' : 'start', Number(recordingSegment)), 'Recording control confirmed.')}>{isRecording ? t('Stop recording') : isPaused ? t('Resume recording') : t('Start recording')}</Button>
               <div className="device-recording-modes" role="group" aria-label={t('Recording mode')} title={recordingStateHint}>
                 <button type="button" className={recordMode === 0 ? 'is-active' : undefined} aria-pressed={recordMode === 0} disabled={recordingModeDisabled || recordMode === 0} onClick={() => changeRecordingMode('smart_capture')}>{t('Smart Capture')}</button>
                 <button type="button" className={lookbackMode ? 'is-active' : undefined} aria-pressed={lookbackMode} disabled={recordingModeDisabled || lookbackMode} onClick={() => changeRecordingMode('lookback')}>{t('Lookback')}</button>
               </div>
-              <Button className="device-recording-action" kind="secondary" disabled={recordingDisabled || !isRecording || !recordingModeKnown} title={recordingStateHint ?? (!isRecording ? (lookbackMode ? t('Start a Lookback recording to preserve.') : t('Start a recording to insert a highlight.')) : undefined)} onClick={() => void runControl({ kind: 'recording', action: lookbackMode ? 'preserve' : 'highlight' }, t('Recording control confirmed.'))}>{lookbackMode ? t('Preserve') : t('Highlight')}</Button>
+              <Button className="device-recording-action" kind="secondary" disabled={recordingDisabled || !isRecording || !recordingModeKnown} title={recordingStateHint ?? (!isRecording ? (lookbackMode ? t('Start a Lookback recording to preserve.') : t('Start a recording to insert a highlight.')) : undefined)} onClick={() => void runControl({ kind: 'recording', action: lookbackMode ? 'preserve' : 'highlight' }, lookbackMode ? 'Recording clip preserved.' : 'Highlight added.')}>{lookbackMode ? t('Preserve') : t('Highlight')}</Button>
             </div>
             {recordingNote ? <div className="device-recording-notes"><small>{recordingNote}</small></div> : null}
           </section>
         </aside>
       </div>
-      {wifiEditorOpen ? <form className="device-wifi-form" onSubmit={(event) => { event.preventDefault(); void confirmWifi(); }}>
-        <div className="device-wifi-fields">
-          <Field id="device-wifi-ssid" label={t('Wi-Fi name')} value={wifiSsid} onChange={setWifiSsid} maxLength={32} required/>
-          <Field id="device-wifi-password" label={t('Wi-Fi password')} value={wifiPassword} onChange={setWifiPassword} type="password" maxLength={32}/>
-          <Field label={t('Security')}><Select ariaLabel={t('Security')} value={wifiEncryption} onChange={(value) => setWifiEncryption(value as 'open' | 'wpa2' | 'wpa3')} options={[{ value: 'wpa2', label: 'WPA2' }, { value: 'wpa3', label: 'WPA3' }, { value: 'open', label: t('Open network') }]}/></Field>
+      {canEdit && wifiDialogOpen ? <DeviceWifiDialog name={deviceName} t={t} bluetooth={bleConnected} bluetoothConnecting={connectingBle}
+        busy={Boolean(busy)} events={connectionEvents} onClose={() => setWifiDialogOpen(false)} onConnect={confirmWifi}/> : null}
+      {!wifiDialogOpen && lastConnectionEvent && lastConnectionEvent.state !== 'done' ? <div className={lastConnectionEvent.state === 'failed' ? 'device-diagnostics-link inline-alert inline-alert-error' : 'device-diagnostics-link hint'} role={lastConnectionEvent.state === 'failed' ? 'alert' : 'status'}>
+        <span>{t(stageLabels[lastConnectionEvent.stage])} · {t(lastConnectionEvent.state === 'failed' ? 'Failed' : 'In progress')}</span>
+        <a href={pageHref('diagnostics')} onClick={(event) => followPage(event, 'diagnostics')}>{t('View connection diagnostics')}</a>
+      </div> : null}
+      <div className="device-card-footer">
+        <a href={pageHref('recordings')} onClick={(event) => followPage(event, 'recordings')}>{t('View recording files')}<span aria-hidden="true">→</span></a>
+      </div>
+    </section> : null}
+    {page === 'firmware' ? <>
+    <section className="device-status-card">
+      <header>
+        <h3>{t('Current firmware version')}{' '}{String(statusFirmware ?? '—')}</h3>
+        <div className="device-status-header-actions">
+          {bleConnected ? <span className="status-pill status-ready">{t('BLE connected')}</span> : null}
+          {canEdit ? <Button kind="secondary" disabled={Boolean(busy)} onClick={() => void toggleBle()}>{bleConnected ? t('Disconnect BLE') : t('Connect BLE')}</Button> : null}
         </div>
-        <div className="form-actions"><Button type="submit" disabled={Boolean(busy) || !wifiSsid.trim()}>{busy === 'wifi-configure' ? t('Configuring…') : t('Confirm')}</Button><Button type="button" kind="secondary" disabled={Boolean(busy)} onClick={() => setWifiEditorOpen(false)}>{t('Cancel')}</Button></div>
-      </form> : null}
-      {diagnostics ? <details className="device-maintenance-disclosure" open={connectionEvents.some((event) => event.state === 'failed' || event.state === 'running')}><summary>{t('Connection diagnostics')}</summary>{diagnostics}</details> : null}
+      </header>
     </section>
+    <section className="firmware-card">
+      <div className="firmware-summary"><p className="eyebrow">{t('Firmware repository')}</p><h3>{firmware ? `${firmware.firmware.version} · ${t(firmware.firmware.release_channel === 'developer' ? 'Developer' : 'Production')}` : t('Check for firmware updates')}</h3>{firmwareNotes.length > 0 ? <div className="firmware-release-notes">{firmwareNotes.map((line, index) => <p key={`${index}-${line}`}>{line}</p>)}</div> : <p>{firmware ? (firmware.firmware.up_to_date ? t('This device is up to date in the selected channel.') : t('A newer firmware version is available in the local repository.')) : t('OTA uses a verified local copy. Upload custom firmware or explicitly import it from the configured official source.')}</p>}{firmware ? <small>{t(firmware.firmware.source === 'official' ? 'Official import' : 'Custom upload')} · {formatBytes(firmware.firmware.package_size)} · SHA-256 {firmware.firmware.checksum.replace(/^sha256:/, '').slice(0, 12)}… · {bleConnected ? t('Install through BLE') : t('Install through server')}</small> : null}{otaProgress !== null ? <div className="ota-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={otaProgress}><span style={{ width: `${otaProgress}%` }}/><small>{t('Transferring firmware… {percent}%', { percent: otaProgress })}</small></div> : null}</div>
+      <div className="firmware-actions"><Select ariaLabel={t('Release channel')} value={firmwareChannel} onChange={(value) => { setFirmwareChannel(value as 'production' | 'developer'); setFirmware(undefined); }} options={[{ value: 'production', label: t('Production'), description: t('Stable firmware intended for end users.') }, { value: 'developer', label: t('Developer'), description: t('Developer firmware for explicit testing and integration.') }]}/><Button kind="secondary" disabled={!current?.hardware_version || Boolean(busy)} title={!current?.hardware_version ? t('Connect through WebSocket or BLE first so the hardware version can be identified.') : undefined} onClick={() => void checkFirmware()}>{busy === 'firmware-check' ? t('Checking…') : t('Check local')}</Button>{canRelease ? <Button kind="secondary" disabled={!current?.hardware_version || Boolean(busy)} title={!current?.hardware_version ? t('Connect through WebSocket or BLE first so the hardware version can be identified.') : undefined} onClick={() => void importOfficialFirmware()}>{busy === 'firmware-import' ? t('Importing…') : t('Import official')}</Button> : null}{canRelease && firmware ? <Button disabled={!controlConnected || Boolean(busy)} onClick={() => { if (globalThis.confirm(t('Install firmware {version} from the {channel} channel now?', { version: firmware.firmware.version, channel: t(firmwareChannel === 'developer' ? 'Developer' : 'Production') }))) void installFirmware(); }}>{busy === 'firmware-install' ? (otaProgress === null ? t('Starting…') : `${otaProgress}%`) : firmware.firmware.up_to_date ? t('Reinstall') : t('Install update')}</Button> : null}</div>
+      {!current?.hardware_version ? <div className="firmware-requirement-note"><strong>{t('Hardware version is not available yet')}</strong><span>{t('Bring the device online through WebSocket, or connect it through BLE. Firmware actions will unlock after device information is refreshed.')}</span></div> : null}
+    </section>
+    {!canSync ? <section className="operation-card"><h3>{t('Firmware controls')}</h3><p>{t('Read-only access: device changes are disabled.')}</p><div className="form-actions">{['Import official', 'Upload custom firmware', 'Install update'].map((label) => <Button key={label} kind="secondary" disabled>{t(label)}</Button>)}</div></section> : null}
+    {canRelease ? <details className="firmware-repository-card"><summary>{t('Upload custom firmware')}</summary><div className="firmware-upload-grid"><div className="file-input-field">
+      <input ref={firmwarePicker} id="firmware-file" type="file" accept=".bin,application/octet-stream" hidden onChange={(event) => {
+        const file = event.currentTarget.files?.[0];
+        if (file) setUploadFile(file);
+        event.currentTarget.value = '';
+      }}/>
+      <Button type="button" kind="secondary" aria-describedby="firmware-file-selection" onClick={() => firmwarePicker.current?.click()}>{t('Choose firmware file')}</Button>
+      <small id="firmware-file-selection" role="status">{uploadFile ? `${uploadFile.name} · ${formatBytes(uploadFile.size)}` : t('No file selected')}</small>
+      <small>{t('The uploaded package is stored locally and verified again before every OTA transfer.')}</small>
+    </div><Field id="firmware-version" label={t('Firmware version')} value={uploadVersion} onChange={setUploadVersion} placeholder="v0.5.4-dev"/><Field id="firmware-crc16" label="CRC16" value={uploadCrc16} onChange={setUploadCrc16} placeholder="0–65535"/><Field id="firmware-max-chunk" label={t('Maximum BLE chunk')} value={uploadMaxBleChunk} onChange={setUploadMaxBleChunk} placeholder="0"/><Field id="firmware-notes" label={t('Release notes')} value={uploadNotes} onChange={setUploadNotes}/><div className="firmware-upload-action"><small>{t('Hardware {hardware} · {channel} channel', { hardware: String(current?.hardware_version ?? '—'), channel: t(firmwareChannel === 'developer' ? 'Developer' : 'Production') })}</small><Button disabled={!uploadFile || !uploadVersion.trim() || !uploadCrc16.trim() || Boolean(busy)} onClick={() => void uploadFirmware()}>{busy === 'firmware-upload' ? t('Uploading…') : t('Upload to local repository')}</Button></div></div></details> : null}
+    </> : null}
+    {page === 'recordings' ? <>
+    {storagePaused ? <RecordingStorageNotice blocked={storagePaused} t={t} detail="Free disk space to let the server retry queued uploads."/> : null}
     <section className="sync-overview">
       <div className="sync-progress-panel">
         <div className="sync-progress-header"><span>{t('Transfer speed')}</span><strong>{formatSpeed(transferSpeed)}</strong></div>
         <div className="sync-progress-item">
-          <div className="sync-progress-label"><span>{t('Current transfer')}</span><strong>{percentageLabel(currentFilePercent)}</strong></div>
-          <div className="sync-progress-track" role="progressbar" aria-label={t('Current transfer')} aria-valuemin={0} aria-valuemax={100} aria-valuenow={currentFilePercent ?? undefined}><span style={{ width: `${currentFilePercent ?? 0}%` }}/></div>
+          <div className="sync-progress-label"><span>{t('Current transfer')}</span><strong>{currentFilePercent !== null ? percentageLabel(currentFilePercent) : '—'}</strong></div>
+          <div className="sync-progress-track" role={currentFilePercent !== null ? 'progressbar' : undefined} aria-label={t('Current transfer')} aria-valuemin={0} aria-valuemax={100} aria-valuenow={currentFilePercent ?? undefined}><span style={{ width: `${currentFilePercent ?? 0}%` }}/></div>
         </div>
         <div className="sync-progress-item">
           <div className="sync-progress-label"><span>{t('Overall progress')}</span><strong>{percentageLabel(overallPercent)}</strong></div>
@@ -739,38 +881,30 @@ export function DeviceManagement({ devices, t, canEdit, canRelease, canSync = tr
         </div>
       </div>
       <div className="sync-metrics">
-        {[['Pending synchronization', counts.pending, 'neutral'], ['Synced', counts.synced, 'ready'], ['Synced bytes', formatBytes(summary?.synced_bytes ?? 0), 'neutral']].map(([label, value, tone]) => <article key={String(label)} className={`sync-metric sync-metric-${tone}`}><span>{t(String(label))}</span><strong>{String(value)}</strong></article>)}
+        {[['Pending', counts.pending, 'neutral'], ['Synced', counts.synced, 'ready'], ['Failed', counts.failed, 'failed'], ['Synced bytes', formatBytes(summary?.synced_bytes ?? 0), 'neutral']].map(([label, value, tone]) => <article key={String(label)} className={`sync-metric sync-metric-${tone}`}><span>{t(String(label))}</span><strong>{String(value)}</strong></article>)}
       </div>
     </section>
-    <section className="recording-sync-card"><header><div><p className="eyebrow">{t('Recording synchronization')}</p><h3>{t('Device recordings')}</h3></div><span>{t('{count} recordings', { count: summary?.total ?? 0 })}</span></header>
-      {!workspace ? <div className="loading-panel"><span className="spinner"/><span>{t('Loading…')}</span></div> : workspace.files.length === 0 ? <div className="empty-state"><h3>{t('No recordings discovered')}</h3><p>{t('Run a recording scan while the device is online.')}</p></div> : <div className="table-wrap"><table className="data-table sync-table"><colgroup><col className="sync-col-status"/><col className="sync-col-session"/><col className="sync-col-size"/><col className="sync-col-timestamp"/><col className="sync-col-upload"/><col className="sync-col-actions"/></colgroup><thead><tr><th>{t('Status')}</th><th>{t('Session')}</th><th>{t('Size')}</th><th>{t('Timestamp')}</th><th>{t('Upload time')}</th><th>{t('Actions')}</th></tr></thead><tbody>{visibleFiles.map((file) => {
-        const stamp = sessionTimestamp(file.session_id); const language = globalThis.document?.documentElement.lang;
-        return <tr key={file.id} title={file.id}><td><span className={`status-pill status-${file.status}`} title={file.error_code ?? undefined}>{t(file.status)}</span></td><td><strong>{file.session_id}</strong></td><td>{formatBytes(file.actual_size ?? file.expected_size)}</td><td><time dateTime={stamp?.iso} title={sessionTimestampTitle(file.session_id, language)}>{formatSessionTimestamp(file.session_id, language)}</time></td><td><time dateTime={file.synced_at ?? undefined} title={isoTimestampTitle(file.synced_at, language)}>{formatIsoTimestamp(file.synced_at, language)}</time></td><td><div className="sync-row-actions">
-          {file.status === 'pending' && canSync ? <Button kind="secondary" disabled={!wsConnected || syncActive || Boolean(busy)} onClick={() => syncFile(file)}>{busy === 'sync' ? t('Requesting…') : t('Sync now')}</Button> : null}
-          {file.status === 'failed' && canSync ? <Button kind="secondary" disabled={Boolean(busy)} onClick={() => syncFile(file)}>{busy === `retry:${file.id}` ? t('Retrying…') : t('Retry')}</Button> : null}
-          {file.status === 'synced' && canRelease ? <Button className="icon-action" kind="danger" icon="trash" aria-label={t('Delete')} title={t('Delete')} disabled={Boolean(busy)} onClick={() => requestDeleteFile(file)}><span className="sr-only">{busy === `delete:${file.id}` ? t('Deleting…') : t('Delete')}</span></Button> : null}
-          {file.status === 'synced' && file.attribute === 0 ? <InlineLc3Player fileId={file.id} t={t}/> : null}
-        </div></td></tr>;
-      })}</tbody></table>{recordingPageCount > 1 ? <nav className="table-pagination" aria-label={t('Pagination')}><Button kind="ghost" disabled={currentRecordingPage === 0} onClick={() => setRecordingPage((page) => Math.max(0, page - 1))}>{t('Previous')}</Button><span>{t('Page {page} of {total}', { page: currentRecordingPage + 1, total: recordingPageCount })}</span><Button kind="ghost" disabled={currentRecordingPage >= recordingPageCount - 1} onClick={() => setRecordingPage((page) => Math.min(recordingPageCount - 1, page + 1))}>{t('Next')}</Button></nav> : null}</div>}
-    </section>
-    <details className="device-maintenance-disclosure"><summary>{t('Device settings and diagnostics')}</summary>
-    <section className="firmware-card">
-      <div className="firmware-summary"><p className="eyebrow">{t('Firmware repository')}</p><h3>{firmware ? `${firmware.firmware.version} · ${t(firmware.firmware.release_channel === 'developer' ? 'Developer' : 'Production')}` : t('Check for firmware updates')}</h3>{firmwareNotes.length > 0 ? <div className="firmware-release-notes">{firmwareNotes.map((line, index) => <p key={`${index}-${line}`}>{line}</p>)}</div> : <p>{firmware ? (firmware.firmware.up_to_date ? t('This device is up to date in the selected channel.') : t('A newer firmware version is available in the local repository.')) : t('OTA uses a verified local copy. Upload custom firmware or explicitly import it from the configured official source.')}</p>}{firmware ? <small>{t(firmware.firmware.source === 'official' ? 'Official import' : 'Custom upload')} · {formatBytes(firmware.firmware.package_size)} · SHA-256 {firmware.firmware.checksum.replace(/^sha256:/, '').slice(0, 12)}… · {bleConnected ? t('Install through BLE') : t('Install through server')}</small> : null}{otaProgress !== null ? <div className="ota-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={otaProgress}><span style={{ width: `${otaProgress}%` }}/><small>{t('Transferring firmware… {percent}%', { percent: otaProgress })}</small></div> : null}</div>
-      <div className="firmware-actions"><Select ariaLabel={t('Release channel')} value={firmwareChannel} onChange={(value) => { setFirmwareChannel(value as 'production' | 'developer'); setFirmware(undefined); }} options={[{ value: 'production', label: t('Production'), description: t('Stable firmware intended for end users.') }, { value: 'developer', label: t('Developer'), description: t('Developer firmware for explicit testing and integration.') }]}/><Button kind="secondary" disabled={!current?.hardware_version || Boolean(busy)} title={!current?.hardware_version ? t('Connect through WebSocket or BLE first so the hardware version can be identified.') : undefined} onClick={() => void checkFirmware()}>{busy === 'firmware-check' ? t('Checking…') : t('Check local')}</Button>{canRelease ? <Button kind="secondary" disabled={!current?.hardware_version || Boolean(busy)} title={!current?.hardware_version ? t('Connect through WebSocket or BLE first so the hardware version can be identified.') : undefined} onClick={() => void importOfficialFirmware()}>{busy === 'firmware-import' ? t('Importing…') : t('Import official')}</Button> : null}{canRelease && firmware ? <Button disabled={!controlConnected || Boolean(busy)} onClick={() => { if (globalThis.confirm(t('Install firmware {version} from the {channel} channel now?', { version: firmware.firmware.version, channel: t(firmwareChannel === 'developer' ? 'Developer' : 'Production') }))) void installFirmware(); }}>{busy === 'firmware-install' ? (otaProgress === null ? t('Starting…') : `${otaProgress}%`) : firmware.firmware.up_to_date ? t('Reinstall') : t('Install update')}</Button> : null}</div>
-      {!current?.hardware_version ? <div className="firmware-requirement-note"><strong>{t('Hardware version is not available yet')}</strong><span>{t('Bring the device online through WebSocket, or connect it through BLE below. Firmware actions will unlock after device information is refreshed.')}</span></div> : null}
-    </section>
-    {!canSync ? <section className="operation-card"><h3>{t('Firmware and synchronization controls')}</h3><p>{t('Read-only access: changes and credential creation are disabled.')}</p><div className="form-actions">{['Import official', 'Upload custom firmware', 'Install update', 'Sync now', 'Retry', 'Reset sync state'].map((label) => <Button key={label} kind="secondary" disabled>{t(label)}</Button>)}</div></section> : null}
-    {canRelease ? <details className="firmware-repository-card"><summary>{t('Upload custom firmware')}</summary><div className="firmware-upload-grid"><div className="file-input-field"><label htmlFor="firmware-file">{t('Firmware file')}</label><input id="firmware-file" type="file" accept=".bin,application/octet-stream" onChange={(event) => setUploadFile(event.target.files?.[0])}/><small>{uploadFile ? `${uploadFile.name} · ${formatBytes(uploadFile.size)}` : t('The uploaded package is stored locally and verified again before every OTA transfer.')}</small></div><Field id="firmware-version" label={t('Firmware version')} value={uploadVersion} onChange={setUploadVersion} placeholder="v0.5.4-dev"/><Field id="firmware-crc16" label="CRC16" value={uploadCrc16} onChange={setUploadCrc16} placeholder="0–65535"/><Field id="firmware-max-chunk" label={t('Maximum BLE chunk')} value={uploadMaxBleChunk} onChange={setUploadMaxBleChunk} placeholder="0"/><Field id="firmware-notes" label={t('Release notes')} value={uploadNotes} onChange={setUploadNotes}/><div className="firmware-upload-action"><small>{t('Hardware {hardware} · {channel} channel', { hardware: String(current?.hardware_version ?? '—'), channel: t(firmwareChannel === 'developer' ? 'Developer' : 'Production') })}</small><Button disabled={!uploadFile || !uploadVersion.trim() || !uploadCrc16.trim() || Boolean(busy)} onClick={() => void uploadFirmware()}>{busy === 'firmware-upload' ? t('Uploading…') : t('Upload to local repository')}</Button></div></div></details> : null}
-    {canSync ? <section className="sync-control-card">
-      <div><h3>{t('Synchronization recovery')}</h3><p>{t('Reset failed or stale synchronization attempts without deleting recordings, then request a fresh device inventory.')}</p></div>
-      <div><Button kind="secondary" disabled={!summary?.failed || Boolean(busy)} onClick={() => { if (globalThis.confirm(t('Reset failed synchronization attempts and scan again?'))) void run('reset-failed', () => api(`/devices/${encodeURIComponent(deviceId)}/recording-sync/reset`, { method: 'POST', body: JSON.stringify({ mode: 'failed', reason: 'Administrator reset failed synchronization attempts' }) }), t('Failed synchronization attempts were reset.')); }}>{t('Reset failed')}</Button><Button kind="danger" disabled={Boolean(busy)} onClick={() => { if (globalThis.confirm(t('Reset failed and stale synchronization attempts? Recording objects will not be deleted.'))) void run('reset-stale', () => api(`/devices/${encodeURIComponent(deviceId)}/recording-sync/reset`, { method: 'POST', body: JSON.stringify({ mode: 'failed_and_stale', reason: 'Administrator reset failed and stale synchronization attempts' }) }), t('Failed and stale synchronization attempts were reset.')); }}>{t('Reset failed and stale')}</Button></div>
-    </section> : null}
-    <section className="device-lower-grid"><article><p className="eyebrow">{t('Latest semantic command')}</p><DataTable data={workspace?.latest_command ?? commands} t={t} emptyMessage={t('No reviewed commands have been requested for this device.')}/></article><article><p className="eyebrow">{t('Public capability manifest')}</p><DataTable data={capabilities} t={t}/></article></section>
-    </details>
-    {deleteFileTarget ? <div className="secret-dialog-backdrop"><section className="secret-dialog device-delete-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-recording-title">
+    {libraryNode}
+    </> : null}
+    {page === 'diagnostics' ? <>
+      <section className="content-card device-diagnostics-summary">
+        <h3>{t('Connection diagnostics')}</h3>
+        <dl className="device-diagnostic-states">
+          <div><dt>{t('Bluetooth')}</dt><dd>{t(bleConnected ? 'Connected' : 'Disconnected')}</dd></div>
+          <div><dt>Wi-Fi</dt><dd>{t(connection.wifi === 'unknown' ? 'Not read yet' : wifiConnected ? 'Connected' : 'Disconnected')}</dd></div>
+          <div><dt>{t('Server connection')}</dt><dd>{t(connection.server === 'unknown' ? 'Not read yet' : wsConnected ? 'Online' : 'Offline')}</dd></div>
+        </dl>
+      </section>
+      {diagnostics ?? <section className="content-card device-diagnostics-summary"><h3>{t('Last connection attempt')}</h3>
+        <p>{t('Connect BLE or configure Wi-Fi from device details to see the steps here.')}</p>
+        <a href={pageHref('details')} onClick={(event) => followPage(event, 'details')}>{t('Device details')}</a>
+      </section>}
+    <section className="device-lower-grid"><article><p className="eyebrow">{t('Latest semantic command')}</p><DataTable data={latestCommands[0]} t={t} emptyMessage={t('No reviewed commands have been requested for this device.')}/></article><article><p className="eyebrow">{t('Public capability manifest')}</p><DataTable data={capabilities} t={t}/></article></section>
+    </> : null}
+    {page === 'recordings' && deleteFileTarget ? <div className="secret-dialog-backdrop"><section className="secret-dialog device-delete-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-recording-title">
       <header><span className="secret-dialog-icon"><Icon name="file" size={24}/></span><div><p className="eyebrow">{t('Recording file')}</p><h2 id="delete-recording-title">{t('Delete synchronized recording')}</h2><p>{t('The recording object will be deleted from the server. The original file on the device is not deleted.')}</p></div></header>
-      <div className="device-delete-dialog-body"><Field id="recording-delete-reason" label={t('Reason for deletion')} value={deleteFileReason} onChange={setDeleteFileReason} maxLength={256} wide required/>{deleteFileError ? <div className="inline-alert inline-alert-error" role="alert">{deleteFileError}</div> : null}</div>
-      <div className="device-delete-dialog-actions"><Button kind="secondary" disabled={busy === `delete:${deleteFileTarget.id}`} onClick={() => { setDeleteFileTarget(null); setDeleteFileReason(''); setDeleteFileError(''); }}>{t('Cancel')}</Button><Button kind="danger" disabled={!deleteFileReason.trim() || busy === `delete:${deleteFileTarget.id}`} onClick={() => void confirmDeleteFile()}>{busy === `delete:${deleteFileTarget.id}` ? t('Deleting…') : t('Delete')}</Button></div>
+      <div className="device-delete-dialog-body"><Field id="recording-delete-reason" label={t('Reason for deletion')} value={deleteFileReason} onChange={setDeleteFileReason} maxLength={256} wide required/>{deleteFileError ? <div className="inline-alert inline-alert-error" role="alert">{t(errorCopy(deleteFileError))}</div> : null}</div>
+      <div className="device-delete-dialog-actions"><Button kind="secondary" disabled={busy === `delete:${deleteFileTarget.id}`} onClick={() => { setDeleteFileTarget(null); setDeleteFileReason(''); setDeleteFileError(''); }}>{t('Cancel')}</Button><Button kind="secondary" className="button-danger-hover" disabled={!deleteFileReason.trim() || busy === `delete:${deleteFileTarget.id}`} onClick={() => void confirmDeleteFile()}>{busy === `delete:${deleteFileTarget.id}` ? t('Deleting…') : t('Delete')}</Button></div>
     </section></div> : null}
   </div>;
 }

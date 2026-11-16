@@ -23,11 +23,12 @@ export type ServerConfig = {
   officialFirmwareBaseUrl: string;
   dataDir: string;
   firmwareDir: string;
+  /** Where recovery snapshots live; same volume as storageDir allows hardlinks. */
+  recoveryBackupDir: string;
   databaseFile: string;
   databaseDriver: 'sqlite' | 'postgres';
   databaseUrl?: string;
   databasePoolMax: number;
-  bootstrapSetupToken?: string;
   storageDir: string;
   masterKey: Buffer;
   masterKeyVersion: number;
@@ -186,6 +187,7 @@ export async function loadConfig(environment: NodeJS.ProcessEnv = process.env): 
   await mkdir(storageDir, { recursive: true, mode: 0o700 });
   const firmwareDir = resolve(environment.VOICECAN_FIRMWARE_DIR ?? `${dataDir}/firmware`);
   await mkdir(firmwareDir, { recursive: true, mode: 0o700 });
+  const recoveryBackupDir = resolve(environment.VOICECAN_RECOVERY_BACKUP_DIR ?? `${dataDir}/recovery-backups`);
   const port = Number(environment.VOICECAN_PORT ?? 8787);
   const deploymentProfile = environment.VOICECAN_DEPLOYMENT_PROFILE ?? 'development';
   if (!['development', 'edge', 'intranet', 'production'].includes(deploymentProfile)) throw new Error('VOICECAN_DEPLOYMENT_PROFILE must be development, edge, intranet, or production');
@@ -251,10 +253,8 @@ export async function loadConfig(environment: NodeJS.ProcessEnv = process.env): 
     try { parsed = new URL(databaseUrl); } catch { throw new Error('VOICECAN_DATABASE_URL must be an absolute PostgreSQL URL'); }
     if (!['postgres:', 'postgresql:'].includes(parsed.protocol)) throw new Error('VOICECAN_DATABASE_URL must use postgres:// or postgresql://');
   }
-  const bootstrapSetupToken = environment.VOICECAN_SETUP_TOKEN?.trim();
   const viewerPasswordSetting = environment.VOICECAN_VIEWER_ALLOW_PASSWORD_CHANGE ?? 'true';
   if (!['true', 'false'].includes(viewerPasswordSetting)) throw new Error('VOICECAN_VIEWER_ALLOW_PASSWORD_CHANGE must be true or false');
-  if (bootstrapSetupToken !== undefined && bootstrapSetupToken.length < 32) throw new Error('VOICECAN_SETUP_TOKEN must contain at least 32 characters');
   const downloadGrantDefaultTtlSeconds = integer('VOICECAN_DOWNLOAD_GRANT_DEFAULT_TTL_SECONDS', 300);
   const downloadGrantMinTtlSeconds = integer('VOICECAN_DOWNLOAD_GRANT_MIN_TTL_SECONDS', 60);
   const downloadGrantMaxTtlSeconds = integer('VOICECAN_DOWNLOAD_GRANT_MAX_TTL_SECONDS', 900);
@@ -301,11 +301,11 @@ export async function loadConfig(environment: NodeJS.ProcessEnv = process.env): 
     officialFirmwareBaseUrl,
     dataDir,
     firmwareDir,
+    recoveryBackupDir,
     databaseFile: resolve(environment.VOICECAN_DATABASE_FILE ?? `${dataDir}/device-platform.sqlite`),
     databaseDriver: databaseUrl ? 'postgres' : 'sqlite',
     ...(databaseUrl ? { databaseUrl } : {}),
     databasePoolMax: integer('VOICECAN_DATABASE_POOL_MAX', 20),
-    ...(bootstrapSetupToken ? { bootstrapSetupToken } : {}),
     storageDir,
     masterKey: keyring.keys.get(keyring.currentVersion)!,
     masterKeyVersion: keyring.currentVersion,

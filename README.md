@@ -94,7 +94,7 @@ https://github.com/voicecan/device-platform/blob/main/skills/integrate-voicecan-
 
 Inspect the environment and any existing installation first. Use only the public installation flow and public REST, SDK, Webhook, and MCP interfaces. Preserve existing data and configuration. Follow the selected Skills for dry runs, approvals, credentials, device actions, verification, and reporting.
 
-Never expose or read secrets, passwords, setup tokens, Wi-Fi credentials, temporary URLs, production recordings, or private protocol sources. Ask before any destructive operation, credential creation, DNS or TLS change, cloud-storage change, or real device action. At the end, report the service URL, commands, checks, manual steps, and rollback plan without secrets.
+Never expose or read secrets, passwords, Wi-Fi credentials, temporary URLs, production recordings, or private protocol sources. Ask before any destructive operation, credential creation, DNS or TLS change, cloud-storage change, or real device action. At the end, report the service URL, commands, checks, manual steps, and rollback plan without secrets.
 ```
 
 ### Application packages
@@ -223,7 +223,7 @@ https://github.com/voicecan/device-platform/blob/main/skills/integrate-voicecan-
 
 先检查环境和已有安装。只使用公开安装流程以及公开 REST、SDK、Webhook 和 MCP 接口。保留已有数据和配置，并按照对应 Skill 执行 dry-run、确认、凭据、设备操作、验证和结果报告。
 
-不得读取或暴露 Secret、密码、Setup Token、Wi-Fi 凭据、临时 URL、生产录音或私有协议源码。破坏性操作、创建凭据、DNS/TLS 变更、云存储变更或真实设备操作前必须先询问确认。完成后报告服务 URL、命令、检查结果、人工步骤和回滚方案，报告中不得包含 Secret。
+不得读取或暴露 Secret、密码、Wi-Fi 凭据、临时 URL、生产录音或私有协议源码。破坏性操作、创建凭据、DNS/TLS 变更、云存储变更或真实设备操作前必须先询问确认。完成后报告服务 URL、命令、检查结果、人工步骤和回滚方案，报告中不得包含 Secret。
 ```
 
 ### 应用包

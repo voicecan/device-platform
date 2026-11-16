@@ -3,9 +3,7 @@ export type StartupSummaryInput = {
   deviceWsUrl: string;
   detailedLogPath: string | null;
   dataDirectory: string;
-  setupTokenPath?: string;
-  setupTokenSource?: string;
-  showSetupTokenCommand?: string;
+  setupPending?: boolean;
 };
 
 export function formatStartupSummary(input: StartupSummaryInput): string {
@@ -17,17 +15,14 @@ export function formatStartupSummary(input: StartupSummaryInput): string {
     '  Console:     warnings and errors only',
     `  File logs:   ${input.detailedLogPath ?? 'disabled'}`,
   ];
-  if (input.showSetupTokenCommand) {
+  if (input.setupPending) {
     lines.push(
       '',
       'First-time setup is required',
-      ...(input.setupTokenPath ? [`  Token file:   ${input.setupTokenPath}`] : []),
-      ...(input.setupTokenSource ? [`  Token source: ${input.setupTokenSource}`] : []),
-      `  Show token:   ${input.showSetupTokenCommand}`,
       `  Data dir:     ${input.dataDirectory}`,
       '',
-      `Open ${input.adminUrl}, enter the setup_token, and create the first administrator.`,
-      'The token is temporary and is removed after setup succeeds.',
+      `Open ${input.adminUrl} and create the first administrator.`,
+      'Keep this server private until setup is complete.',
     );
   } else {
     lines.push('  Setup:       complete');

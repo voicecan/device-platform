@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmod, cp, mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
+import { chmod, cp, link, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import type { ServerConfig } from './config.js';
@@ -37,6 +37,18 @@ async function readBackupManifest(root: string): Promise<BackupManifest> {
 
 export type BackupConfig = Pick<ServerConfig, 'dataDir' | 'databaseFile' | 'storageDir' | 'firmwareDir' | 'storageDriver'>;
 
+async function linkOrCopyTree(source: string, target: string): Promise<void> {
+  const entries = await readdir(source, { withFileTypes: true });
+  await mkdir(target, { recursive: true, mode: 0o700 });
+  for (const entry of entries) {
+    const from = resolve(source, entry.name); const to = resolve(target, entry.name);
+    if (entry.isDirectory()) { await linkOrCopyTree(from, to); continue; }
+    if (!entry.isFile()) continue;
+    try { await link(from, to); }
+    catch { await cp(from, to, { errorOnExist: true, force: false }); }
+  }
+}
+
 export async function createBackup(config: BackupConfig, outputDirectory: string): Promise<void> {
   const target = resolve(outputDirectory);
   try { await stat(target); throw new Error('BACKUP_TARGET_EXISTS'); } catch (error) { if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error; }
@@ -48,8 +60,11 @@ export async function createBackup(config: BackupConfig, outputDirectory: string
     await backup(database, resolve(target, 'device-platform.sqlite'));
     await chmod(resolve(target, 'device-platform.sqlite'), 0o600);
   } finally { database.close(); }
-  await cp(config.storageDir, resolve(target, 'objects'), { recursive: true, errorOnExist: true, force: false });
-  await cp(config.firmwareDir, resolve(target, 'firmware'), { recursive: true, errorOnExist: true, force: false });
+  // Objects are immutable, so a hardlink is a complete copy. It costs nothing when
+  // the snapshot lives on the same volume as the object store (the common case for
+  // a dedicated data disk) and falls back to a real copy across volumes.
+  await linkOrCopyTree(config.storageDir, resolve(target, 'objects'));
+  await linkOrCopyTree(config.firmwareDir, resolve(target, 'firmware'));
   for (const name of ['master-keyring.json', 'master.key', 'token-pepper.key']) {
     const source = resolve(config.dataDir, name);
     try { await cp(source, resolve(target, name), { errorOnExist: true, force: false }); } catch (error) { if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error; }

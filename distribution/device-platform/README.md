@@ -18,7 +18,7 @@ Onboarding creates a persistent per-user Profile, starts the service, waits for 
 voicecan-device onboard --no-open
 ```
 
-Complete setup in the trusted Admin page. Keep setup secrets out of shell history, logs, automation output, and source control.
+Create the first administrator in Admin over a private connection before opening access to the service. Keep the administrator password out of shell history, logs, automation output, and source control.
 
 ## Operate the service
 

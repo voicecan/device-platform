@@ -27,11 +27,15 @@ for (const name of ['device-server', 'admin-web', 'device-ui', 'device-web', 'co
 }
 await rm(resolve(runtimeRoot, 'device-server/dist/src'), { recursive: true, force: true });
 
-await copyDirectory(resolve(root, 'packages/access-control/dist'), resolve(bundledRoot, 'access-control/dist'));
-await rm(resolve(bundledRoot, 'access-control/dist/.tsbuildinfo'), { force: true });
-const accessManifest = JSON.parse(await readFile(resolve(root, 'packages/access-control/package.json'), 'utf8'));
-await cp(resolve(root, 'packages/access-control/package.json'), resolve(bundledRoot, 'access-control/package.json'));
-if (accessManifest.name !== '@voicecan/access-control') throw new Error('Unexpected access-control package identity');
+for (const name of ['access-control', 'contracts', 'server-client']) {
+  const source = resolve(root, 'packages', name);
+  const destination = resolve(bundledRoot, name);
+  const manifest = JSON.parse(await readFile(resolve(source, 'package.json'), 'utf8'));
+  if (manifest.name !== `@voicecan/${name}`) throw new Error(`Unexpected ${name} package identity`);
+  await copyDirectory(resolve(source, 'dist'), resolve(destination, 'dist'));
+  await rm(resolve(destination, 'dist/.tsbuildinfo'), { force: true });
+  await cp(resolve(source, 'package.json'), resolve(destination, 'package.json'));
+}
 
 const installedCore = resolve(root, 'node_modules/@voicecan/device-core');
 const coreManifest = JSON.parse(await readFile(resolve(installedCore, 'package.json'), 'utf8'));

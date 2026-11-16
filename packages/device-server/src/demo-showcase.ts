@@ -1,0 +1,34 @@
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import { OPEN_PLATFORM_PERMISSIONS } from '@voicecan/contracts';
+import type { ServerConfig } from './config.js';
+import { encryptSecret, opaqueToken, tokenHash } from './security.js';
+
+// Offline-only seed, called inside seedDemo's transaction after its installation
+// marker and viewer policy checks. These are synthetic examples, never live
+// credentials, queued deliveries, device connections or real customer records.
+export function seedDemoShowcase(db: DatabaseSync, config: ServerConfig, timestamp: string, ids: { admin: string; viewer: string; group: string; device: string; recording: string; application: string; webhook: string }): void {
+  const insert = (table: string, values: Record<string, SQLInputValue>): void => {
+    const columns = Object.keys(values);
+    db.prepare(`INSERT INTO ${table}(${columns.join(',')}) VALUES(${columns.map(() => '?').join(',')}) ON CONFLICT DO NOTHING`).run(...Object.values(values));
+  };
+  const sampleTime = '2026-01-01T12:00:00.000Z';
+  const scopes = OPEN_PLATFORM_PERMISSIONS.map(item => item.code);
+  insert('device_status', { device_id: ids.device, source: 'ws', record_state: 0, record_mode: 0, microphone_mode: 0, microphone_gain_db: 0, usb_state: 0, wifi_state: 0, wifi_mode: 1, relay_state: 1, privacy_mode: 0, earphone_recording: 0, storage_total_kb: 8_388_608, storage_free_kb: 6_291_456, recording_hours: 12, battery_state: 'discharging', battery_percent: 76, battery_temperature_c: 25, battery_voltage_mv: 3900, work_time_seconds: 7200, accumulated_work_time_seconds: 86400, info_updated_at: sampleTime, status_updated_at: sampleTime, storage_updated_at: sampleTime, battery_updated_at: sampleTime, updated_at: sampleTime });
+  insert('open_platform_applications', { id: ids.application, group_id: ids.group, name: 'Demo integrations (sample configuration)', description: 'Synthetic showcase of REST, MCP, Webhooks, permissions and quotas. Credentials are revoked, the OAuth client is suspended and the webhook is disabled. No live integrations.', environment: 'development', status: 'active', channels_json: JSON.stringify(['rest', 'mcp_stdio', 'mcp_remote', 'webhook']), owner_user_id: ids.admin, created_by: ids.admin, created_at: timestamp, updated_at: timestamp });
+  insert('application_collaborators', { id: 'collaborator_demo_owner', application_id: ids.application, user_id: ids.admin, role: 'owner', created_by: ids.admin, created_at: timestamp, updated_at: timestamp });
+  for (const permission of scopes) insert('application_permission_grants', { application_id: ids.application, permission, created_by: ids.admin, created_at: timestamp });
+  insert('application_policies', { application_id: ids.application, updated_by: ids.admin, updated_at: timestamp });
+  insert('application_credentials', { id: 'credential_demo_revoked', application_id: ids.application, group_id: ids.group, kind: 'api_token', name: 'Revoked example credential (sample)', token_prefix: 'vcd_app_demo', token_fingerprint: 'demo-revoked', token_hash: tokenHash(opaqueToken(), config.groupTokenPepper), scopes_json: JSON.stringify(scopes), status: 'revoked', expires_at: sampleTime, revoked_at: sampleTime, created_by: ids.admin, created_at: sampleTime });
+  insert('oauth_clients', { id: 'oauth_client_demo_suspended', application_id: ids.application, group_id: ids.group, name: 'Demo MCP client (suspended sample)', redirect_uris_json: JSON.stringify(['https://example.invalid/oauth/callback']), scopes_json: JSON.stringify(['devices:read', 'recordings:read']), status: 'suspended', created_by: ids.admin, created_at: timestamp, updated_at: timestamp });
+  insert('event_endpoints', { id: ids.webhook, group_id: ids.group, application_id: ids.application, url: 'https://example.invalid/demo-webhook', secret_id: 'secret_demo_disabled', secret_ciphertext: encryptSecret(opaqueToken(), config.masterKey, ids.webhook), enabled: 0, event_types_json: JSON.stringify(['file.synced', 'device.offline']), device_ids_json: JSON.stringify([ids.device]), updated_at: timestamp, created_at: timestamp });
+  for (const status of ['delivered', 'dead'] as const) {
+    const eventId = `evt_demo_${status}`;
+    insert('events', { id: eventId, type: status === 'delivered' ? 'file.synced' : 'device.offline', device_id: ids.device, owner_group_id: ids.group, ownership_epoch: 1, payload_json: JSON.stringify({ demonstration: true, note: 'Synthetic historical example; no real delivery was sent.', file_id: ids.recording }), created_at: sampleTime });
+    insert('event_deliveries', { id: `delivery_demo_${status}`, event_id: eventId, endpoint_id: ids.webhook, status, attempts: status === 'delivered' ? 1 : 3, next_attempt_at: sampleTime, delivered_at: status === 'delivered' ? sampleTime : null, last_status_code: status === 'delivered' ? 200 : 503, last_error: status === 'dead' ? 'DEMO_SAMPLE_DELIVERY_FAILURE' : null, created_at: sampleTime });
+  }
+  for (const status of [200, 403, 429]) insert('open_platform_api_logs', { id: `api_log_demo_${status}`, application_id: ids.application, credential_id: 'credential_demo_revoked', actor_id: ids.viewer, channel: status === 200 ? 'mcp_remote' : 'rest', method: 'GET', route: '/api/v1/recordings', status_code: status, duration_ms: 12, request_id: `demo-sample-${status}`, created_at: sampleTime });
+  insert('application_usage_buckets', { application_id: ids.application, channel: 'rest', bucket_start: sampleTime, request_count: 3, error_count: 2, rate_limited_count: 1 });
+  insert('open_platform_security_alerts', { id: 'alert_demo_example', application_id: ids.application, credential_id: 'credential_demo_revoked', severity: 'info', code: 'DEMO_SAMPLE_CREDENTIAL_REVOKED', status: 'resolved', details_json: JSON.stringify({ demonstration: true, note: 'Synthetic example of credential incident review.' }), resolved_by: ids.admin, resolved_at: sampleTime, created_at: sampleTime });
+  insert('recording_download_grants', { id: 'download_grant_demo_revoked', token_hash: tokenHash(opaqueToken(), config.groupTokenPepper), file_id: ids.recording, device_id: ids.device, group_id: ids.group, ownership_epoch: 1, application_id: ids.application, credential_id: 'credential_demo_revoked', key_version: config.masterKeyVersion, purpose: 'download', expires_at: sampleTime, max_requests: 1, request_count: 1, first_used_at: sampleTime, last_used_at: sampleTime, revoked_at: sampleTime, idempotency_key: 'demo-sample-revoked', request_hash: 'demo-sample', created_at: sampleTime });
+  insert('audit_logs', { id: 'audit_demo_showcase', actor_id: ids.admin, action: 'demo.sample_configuration', resource_type: 'open_platform_application', resource_id: ids.application, group_id: ids.group, application_id: ids.application, request_id: 'demo-sample-seed', result: 'success', reason: 'Synthetic showcase configuration; no live credentials or outbound deliveries.', created_at: sampleTime });
+}

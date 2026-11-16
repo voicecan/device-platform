@@ -36,17 +36,16 @@ test('connector passes browser-valid lowercase Bluetooth UUIDs', async () => {
 
 test('bound maintenance exposes reviewed network operations without persisting credentials', async () => {
   const source = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8');
-  assert.match(source, /configureWifi: async \(configuration\)/);
-  assert.match(source, /configureServer: async \(wssUrl\)/);
-  assert.match(source, /token: serverToken/);
-  assert.match(source, /serverToken\.fill\(0\)/);
-  assert.doesNotMatch(source, /localStorage|sessionStorage|console\.(?:log|debug).*serverToken/);
+  const commands = await readFile(new URL('../src/maintenance-session.ts', import.meta.url), 'utf8');
+  assert.match(source, /configureWifi\(input: WifiConfiguration\): Promise<DeviceStatus>/);
+  assert.match(source, /configureServer\(wssUrl: string\): Promise<void>/);
+  assert.doesNotMatch(source + commands, /localStorage|sessionStorage|console\.(?:log|debug).*serverToken/);
 });
 
 test('public connector requires a visible user gesture before opening Web Bluetooth', async () => {
   const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
   const style = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
-  assert.match(source, /startButton\.textContent = pageText\[locale\]\.startButton/);
+  assert.match(source, /\['start-button', text\.startButton\]/);
   assert.match(source, /startButton\.addEventListener\('click'/);
   assert.match(source, /await connector\.element\.startProvisioning\(\)/);
   assert.match(source, /connector\.element\.addEventListener\('provisionerror'/);

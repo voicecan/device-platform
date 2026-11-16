@@ -1,4 +1,5 @@
-import type { ReactNode } from 'react';
+import { useContext, type ReactNode } from 'react';
+import { errorCopy, LocaleContext } from './i18n.js';
 import type { ConnectionReading } from './connection-reading.js';
 import { Button, Field, Icon, Select, type Translate } from './ui.js';
 import { connectionAdvice, connectionChecks, checkLabels, stageLabels, type ConnectionEvent } from './connection-diagnostics.js';
@@ -14,24 +15,35 @@ type Props = {
 
 export function DeviceConnectionWizard(p: Props) {
   const { t } = p;
+  const locale = useContext(LocaleContext);
   const keepNetwork = p.bluetooth && p.currentNetworkConnected === true && Boolean(p.onUseCurrentNetwork);
   const checks = connectionChecks(p.events);
   const wifiCheck = checks.wifi === 'waiting' && p.bluetooth && !p.busy && p.reading?.wifiConnected === false ? 'disconnected' : checks.wifi;
   const failed = p.events.findLast((event) => event.state === 'failed');
   const progress = p.events.findLast((event) => event.state === 'running');
-  const message = p.error || (failed?.code ? t(connectionAdvice(failed.code)) : p.disconnectNotice);
+  const currentStep = !p.networkStep ? 0 : checks.wifi === 'connected' ? 2 : 1;
+  const message = p.error ? t(errorCopy(p.error)) : t(failed?.code ? connectionAdvice(failed.code) : p.disconnectNotice);
   return <section className="device-setup" aria-label={t('Connect your device')}>
     <header><h2>{t('Connect your device')}</h2><p>{t('Just Bluetooth, then Wi-Fi. Device details open when connection is complete.')}</p></header>
     <ol className="device-setup-steps" aria-label={t('Connection steps')}>
-      <li aria-current={!p.networkStep ? 'step' : undefined} data-complete={p.bluetooth}><span>{p.bluetooth ? '✓' : '1'}</span>{t('Connect Bluetooth')}</li>
-      <li aria-current={p.networkStep ? 'step' : undefined}><span>2</span>{t('Connect Wi-Fi')}</li>
+      {([
+        { label: 'Connect Bluetooth', complete: p.bluetooth },
+        { label: 'Provision Wi-Fi', complete: checks.wifi === 'connected' },
+        { label: 'Wait for device online', complete: checks.server === 'connected' },
+      ] as const).map((step, index) => {
+        const complete = step.complete;
+        const active = index === currentStep;
+        return <li key={step.label} data-complete={complete ? 'true' : 'false'} aria-current={active ? 'step' : undefined}>
+          <span>{complete ? '✓' : index + 1}</span>{t(step.label)}
+        </li>;
+      })}
     </ol>
     <div className="device-setup-body">
       <div className="device-setup-identity"><Icon name="device"/><strong>{p.name}</strong>{p.bluetooth ? <small>{t('Bluetooth connected')}</small> : null}</div>
       {!p.networkStep ? <><h3>{t('Keep your device nearby')}</h3><p>{t('Turn on Bluetooth, then select your device in the window that opens.')}</p>{p.devicePicker}</> : <><h3>{t(keepNetwork ? 'Device Wi-Fi is connected' : 'Which Wi-Fi should the device use?')}</h3><p className={keepNetwork ? 'device-setup-observation' : undefined}>{t(keepNetwork ? 'The device confirmed an existing network. Its Wi-Fi name cannot be read. Continue using that network without rewriting settings.' : 'Choose a Wi-Fi that can reach the server. Wi-Fi names do not have to match.')}</p></>}
       {p.networkStep && p.bluetooth && p.reading ? <div className="device-setup-reading" role="status">
         <span>{p.reading.batteryPercent === null ? t('Battery reading unavailable') : t('Battery {percent}%', { percent: p.reading.batteryPercent })} · {t({ normal: 'Battery normal', low: 'Battery low', charging: 'Battery charging', full: 'Battery full', unknown: 'Battery state unknown' }[p.reading.batteryState])}</span>
-        <time dateTime={p.reading.at}>{t('Read at {time}', { time: new Date(p.reading.at).toLocaleTimeString(undefined, { hour12: false }) })}</time>
+        <time dateTime={p.reading.at}>{t('Read at {time}', { time: new Date(p.reading.at).toLocaleTimeString(locale, { hour12: false }) })}</time>
         {p.reading.batteryState === 'low' ? <p>{t('The device reports low charge. Connect power before retrying. The failure cause has not been established.')}</p> : null}
       </div> : null}
       {p.networkStep && p.networkNotice ? <p className="device-setup-progress device-setup-observation" role="status">{p.networkNotice}</p> : null}

@@ -15,7 +15,7 @@ Deploy only the independent `device-platform`; never connect it to Voicecan `mai
 4. Require the operator to provide the stable domain/TLS route and data directory. Do not change DNS, firewalls, cloud storage, or reverse proxies without explicit permission.
 5. For a generated Docker consumer deployment, run `node scripts/init-deployment.mjs --target <directory> --dry-run`, inspect its proposed files, then rerun without `--dry-run`. Never run this Docker-only initializer for a private-Node selection.
 6. Verify the selected release/runtime or image digest, run the explicit migration, and start the service. Do not rely on startup migrations.
-7. If setup is pending, run `voicecan-device setup open`. Never ask for, generate, read, print, transmit, or store the setup token or administrator password. Continue only after the user says setup is complete.
+7. If setup is pending, run `voicecan-device setup open`. Keep access private until the user creates the first administrator. Never ask for, generate, read, print, transmit, or store the administrator password. Continue only after the user says setup is complete.
 8. Create a distinct least-privilege Application for each consumer through `voicecan-device app create`; create credentials as owner-only Secret References. Keep real values out of commands, chat, and committed files.
 9. Integrate Node with `@voicecan/server-client` or Python with `voicecan-device`. Read [references/events.md](references/events.md) before implementing webhook verification and idempotency; read [references/api.md](references/api.md) for client boundaries.
 10. Run `node scripts/doctor.mjs --url <server-url> --wss-url <device-wss-url> --core-lock <path-to-core-artifacts.lock.json>` and `node scripts/smoke-test.mjs --url <server-url>`. The doctor validates the minimum Node release, HTTPS/WSS policy, the WSS certificate, health endpoints, and the pinned protocol-runtime digest/ABI. Use fixture events before any real device or external message.
@@ -25,7 +25,7 @@ Deploy only the independent `device-platform`; never connect it to Voicecan `mai
 
 - Binding automation may prepare parameters, open the browser, and observe server state, but the user must perform the WebBluetooth selection. Do not auto-unbind, transfer, erase, update firmware, install certificates, or send real messages.
 - Do not expose setup/Admin UI on an untrusted public interface. Use loopback, private network, VPN, or a controlled reverse proxy.
-- Do not put raw Device Tokens, Group API Tokens, webhook secrets, Wi-Fi passwords, or setup tokens in commands, diffs, logs, committed files, or chat.
+- Do not put raw Device Tokens, Group API Tokens, webhook secrets, or Wi-Fi passwords in commands, diffs, logs, committed files, or chat.
 - Treat `file.synced` delivery as at-least-once. Verify the raw body signature, enforce timestamp tolerance, deduplicate event IDs, and download content with group authentication.
 - Preserve user files. Generate into a new directory or fail on collisions; do not mutate an existing application until its framework and routes have been inspected.
 

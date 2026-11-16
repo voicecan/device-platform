@@ -15,12 +15,13 @@ test('quick MCP creates a reusable least-privilege local configuration without e
   migrate(config); const app = await buildServer(config);
   config.publicBaseUrl = await app.listen({ port: 0, host: '127.0.0.1' });
   t.after(async () => { await app.close(); await rm(dataDir, { recursive: true, force: true }); });
-  const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { setup_token: (await readFile(join(dataDir, 'setup-token'), 'utf8')).trim(), username: 'admin', password: 'correct horse battery staple' } });
+  const setup = await app.inject({ method: 'POST', url: '/api/v1/setup/admin', payload: { username: 'admin', password: 'correct horse battery staple' } });
   const login = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'admin', password: 'correct horse battery staple' } });
   const headers = { cookie: String(login.headers['set-cookie']).split(';')[0]!, 'x-csrf-token': login.json().data.csrf_token, origin: config.publicBaseUrl };
   const url = '/api/v1/open-platform/mcp-quick-connect';
   const payload = { group_id: setup.json().data.group_id, client: 'codex' };
-  assert.equal((await app.inject({ url, headers })).json().data.can_install, true);
+  const status = (await app.inject({ url, headers })).json().data;
+  assert.equal(status.can_install, true);
   assert.equal((await app.inject({ method: 'POST', url, headers, payload: { ...payload, install: 'true' } })).statusCode, 400);
   assert.equal((await app.inject({ method: 'POST', url, headers, payload: { ...payload, client: 'claude', install: true } })).statusCode, 404);
   const created = await app.inject({ method: 'POST', url, headers, payload });
@@ -34,7 +35,10 @@ test('quick MCP creates a reusable least-privilege local configuration without e
   assert.equal(capabilities.statusCode, 200);
   assert.equal(capabilities.json().data.channel, 'mcp_stdio');
   assert.deepEqual(capabilities.json().data.scopes.sort(), [...plan.scopes].sort());
-  const entry = plan.config.mcpServers.voicecan_elio;
+  assert.equal(plan.server_name, status.server_names.metadata);
+  assert.match(plan.configuration, new RegExp(`^\\[mcp_servers\\.${plan.server_name}\\]`));
+  assert.ok(plan.install_command.includes(`'mcp' 'add' '${plan.server_name}'`));
+  const entry = plan.config.mcpServers[plan.server_name];
   assert.equal(await verifyLocalMcp(entry), 6);
   const child = spawn(entry.command, entry.args, { stdio: ['pipe', 'pipe', 'pipe'] });
   const messages = await new Promise<Record<string, any>[]>((resolve, reject) => {
@@ -57,6 +61,7 @@ test('quick MCP creates a reusable least-privilege local configuration without e
   assert.equal(reused.json().data.credential_id, plan.credential_id);
   const otherClient = await app.inject({ method: 'POST', url, headers, payload: { ...payload, client: 'claude' } });
   assert.equal(otherClient.json().data.credential_id, plan.credential_id, 'changing client format must not create more credentials');
+  assert.equal(otherClient.json().data.server_name, plan.server_name, 'changing client format keeps the same connection name');
   assert.equal((await app.inject({ method: 'POST', url, headers: { cookie: headers.cookie, origin: config.publicBaseUrl }, payload })).statusCode, 403);
   assert.equal((await app.inject({ method: 'POST', url, headers, payload: { ...payload, scopes: ['devices:sync'] } })).statusCode, 400);
   assert.equal((await app.inject({ method: 'POST', url, headers: { ...headers, origin: 'http://evil.invalid' }, payload })).statusCode, 403);
@@ -70,7 +75,9 @@ test('quick MCP creates a reusable least-privilege local configuration without e
   assert.notEqual(audioPlan.credential_id, plan.credential_id, 'content access must not widen a metadata credential');
   assert.deepEqual(audioPlan.scopes, [...plan.scopes, 'recordings:download_link:create', 'recordings:download_link:revoke']);
   assert.equal(audio.body.includes('vcd_app_'), false);
-  const openclaw = JSON.parse(audioPlan.configuration).mcp.servers.voicecan_elio_recordings;
+  assert.equal(audioPlan.server_name, status.server_names.recordings);
+  assert.notEqual(audioPlan.server_name, plan.server_name);
+  const openclaw = JSON.parse(audioPlan.configuration).mcp.servers[audioPlan.server_name];
   assert.equal(openclaw.transport, undefined);
   assert.equal(openclaw.enabled, true);
   assert.equal(typeof openclaw.command, 'string');
@@ -82,6 +89,15 @@ test('quick MCP creates a reusable least-privilege local configuration without e
   assert.equal(metadataAfter.json().data.credential_id, plan.credential_id);
   const audioAgain = await app.inject({ method: 'POST', url, headers, payload: { ...payload, client: 'openclaw', access: 'recordings', consent: true } });
   assert.equal(audioAgain.json().data.credential_id, audioPlan.credential_id);
+  const harness = await app.inject({ method: 'POST', url, headers, payload: { ...payload, client: 'deepseek_harness', access: 'recordings', consent: true } });
+  assert.equal(harness.statusCode, 200, harness.body);
+  const harnessPlan = harness.json().data;
+  assert.equal(harnessPlan.credential_id, audioPlan.credential_id);
+  assert.match(harnessPlan.server_name, /^[a-z0-9_]{1,32}$/);
+  assert.match(harnessPlan.configuration, /name: "@deepseek-ai\/dsh-mcp-client"/);
+  assert.match(harnessPlan.configuration, /transport: stdio/);
+  assert.ok(harnessPlan.configuration.includes(JSON.stringify(openclaw.args)));
+  assert.equal(harness.body.includes('vcd_app_'), false);
   assert.equal((await app.inject({ method:'POST', url, headers, payload:{...payload,access:'control',consent:true} })).statusCode,400);
   const revoked = await app.inject({ method: 'DELETE', url: `/api/v1/open-platform/applications/${plan.application_id}/credentials/${plan.credential_id}`, headers, payload: { reason: 'Test revocation' } });
   assert.equal(revoked.statusCode, 200, revoked.body);

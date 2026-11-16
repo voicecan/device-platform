@@ -81,8 +81,12 @@ try {
   if (!admin.ok || !(await admin.text()).includes('Voicecan Device Server Admin')) throw new Error('Packaged Admin page failed');
   const doctor = spawnSync(process.execPath, [cli, 'doctor'], { cwd: installation, env: environment, encoding: 'utf8' });
   if (doctor.status !== 0 || !doctor.stdout.includes('OK Core')) throw new Error(`Packaged doctor failed: ${doctor.stderr}`);
-  const token = spawnSync(process.execPath, [cli, 'show-setup-token'], { cwd: installation, env: environment, encoding: 'utf8' });
-  if (token.status !== 0 || token.stdout.trim().length < 32) throw new Error('Packaged setup token command failed');
+  const setup = await fetch(`http://127.0.0.1:${port}/api/v1/setup/admin`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'test-admin', password: 'packaged test password' }),
+  });
+  if (setup.status !== 201) throw new Error(`Packaged setup returned HTTP ${setup.status}`);
 
   server.kill('SIGTERM');
   await new Promise((accept) => server.once('exit', accept));

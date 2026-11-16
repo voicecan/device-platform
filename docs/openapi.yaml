@@ -289,10 +289,15 @@ components:
     DeviceAccessSettings:
       type: object
       additionalProperties: false
-      required: [ble_service_uuid, preferred_device_ws_url, device_ws_urls]
+      required: [ble_service_uuid, preferred_device_ws_url, device_ws_urls, device_ws_issue]
       properties:
         ble_service_uuid: { type: string, format: uuid, description: Advertised BLE Service UUID configured at server startup. }
-        preferred_device_ws_url: { type: string, format: uri }
+        preferred_device_ws_url:
+          description: Recommended device WebSocket URL, or an empty string when no candidate can be offered.
+          oneOf: [{ type: string, format: uri, pattern: '^wss?://' }, { const: '' }]
+        device_ws_issue:
+          description: Configuration issue with the selected or automatically detected address. A null value means these checks passed.
+          enum: [null, INVALID_DEVICE_WS_URL, DEVICE_WS_LOOPBACK, DEVICE_WS_LISTENER_UNREACHABLE, DEVICE_WS_ADDRESS_UNAVAILABLE]
         device_ws_urls:
           type: array
           items:
@@ -397,11 +402,10 @@ components:
     SetupAdminRequest:
       type: object
       additionalProperties: false
-      required: [setup_token, username, password]
+      required: [username, password]
       properties:
-        setup_token: { type: string, writeOnly: true }
         username: { type: string, minLength: 1, maxLength: 64 }
-        password: { type: string, minLength: 12, maxLength: 256, writeOnly: true }
+        password: { type: string, minLength: 1, maxLength: 256, writeOnly: true }
         display_name: { type: string, maxLength: 128 }
     LoginRequest:
       type: object
@@ -581,7 +585,10 @@ paths:
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/SetupAdminRequest' } } }
-      responses: { '201': { description: Created }, '403': { description: Invalid, expired, or consumed setup token } }
+      responses:
+        '201': { description: Created }
+        '403': { description: Setup already complete or request from another origin }
+        '409': { description: Another request completed setup concurrently }
   /auth/login:
     post:
       summary: Create a human session
@@ -616,6 +623,21 @@ paths:
       responses:
         '200':
           description: Device access settings
+          content: { application/json: { schema: { $ref: '#/components/schemas/DeviceAccessSettings' } } }
+    post:
+      summary: Check a device WebSocket address before binding
+      security: [{ sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                device_ws_url: { type: string, maxLength: 1000 }
+      responses:
+        '200':
+          description: Device access settings and the check result for the selected address
           content: { application/json: { schema: { $ref: '#/components/schemas/DeviceAccessSettings' } } }
   /auth/change-password:
     post: { summary: Change current password and revoke sessions, description: Group viewers may be blocked by VOICECAN_VIEWER_ALLOW_PASSWORD_CHANGE., security: [{ sessionCookie: [] }], responses: { '200': { description: Changed }, '403': { description: Password changes disabled for Group viewers } } }
@@ -668,7 +690,7 @@ paths:
       summary: List saved binding tasks visible to the signed-in group administrator
       security: [{ sessionCookie: [] }]
       parameters:
-        - { name: filter, in: query, schema: { type: string, enum: [unfinished, all], default: unfinished } }
+        - { name: filter, in: query, schema: { type: string, enum: [unfinished, all, archived], default: unfinished } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
         - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
       responses: { '200': { description: Paginated items and total_count; no launch or device credentials }, '400': { description: Invalid pagination }, '403': { description: Administrator required } }
@@ -680,6 +702,13 @@ paths:
     post:
       summary: Exchange a single-use launch fragment for an HttpOnly binding browser session
       responses: { '200': { description: Browser session established }, '403': { description: Launch is invalid, expired, reused, or from another Origin } }
+  /binding-intents/{id}/history:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    patch:
+      summary: Archive or restore a binding task in the signed-in administrator's history
+      security: [{ sessionCookie: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [archived], properties: { archived: { type: boolean } } } } } }
+      responses: { '200': { description: Personal archive state updated }, '400': { description: Invalid archive state }, '403': { description: CSRF or permissions rejected }, '404': { description: Task missing or outside group } }
   /binding-intents/{id}/browser:
     get:
       summary: Resume a Binding Intent after refresh without an Admin session
@@ -954,13 +983,28 @@ paths:
       summary: Queue an idempotent sync command
       security: [{ sessionCookie: [] }, { groupToken: [] }]
       parameters: [{ in: path, name: id, required: true, schema: { type: string } }, { in: header, name: Idempotency-Key, required: true, schema: { type: string } }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { mode: { type: string, enum: [all], description: Explicitly restore automatic upload of all pending recordings. Omit to preserve the current selection. } } } } } }
       responses: { '202': { description: Queued }, '409': { description: Idempotency conflict } }
   /devices/{id}/recording-progress:
     get:
       summary: Read lightweight active-transfer and sync-round progress
       security: [{ applicationToken: [devices:read, recordings:read] }, { sessionCookie: [] }]
       parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
-      responses: { '200': { description: Active transfer bytes/speed, round counters and aggregate file counts }, '404': { description: Missing or unauthorized } }
+      responses: { '200': { description: Active transfer bytes/speed, round counters, aggregate file counts and sync_mode }, '404': { description: Missing or unauthorized } }
+  /devices/{id}/recording-sync/selected:
+    post:
+      summary: Queue only the selected pending recordings and hold the rest
+      security: [{ applicationToken: [devices:sync, recordings:read] }, { sessionCookie: [] }]
+      parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [file_ids], properties: { file_ids: { type: array, minItems: 1, maxItems: 500, items: { type: string } } } } } } }
+      responses: { '202': { description: Selection saved and queued }, '404': { description: Device or recording missing or unauthorized }, '409': { description: Device offline, a transfer is active, or recording status changed } }
+  /devices/{id}/recording-sync/preferences:
+    patch:
+      summary: Enable automatic recording uploads or hold new recordings for manual selection
+      security: [{ applicationToken: [devices:sync] }, { sessionCookie: [] }]
+      parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [automatic_sync], properties: { automatic_sync: { type: boolean } } } } } }
+      responses: { '200': { description: Preference saved }, '404': { description: Device missing or unauthorized }, '409': { description: Device operation or connection changed } }
   /devices/{id}/recording-sync:
     get:
       summary: Read Device connection state and recording synchronization health
@@ -999,18 +1043,63 @@ paths:
     post: { summary: Preview historical authorization transfer, security: [{ sessionCookie: [] }], parameters: [{ in: path, name: id, required: true, schema: { type: string } }], responses: { '200': { description: Version and confirmation token } } }
   /devices/{id}/group:
     put: { summary: CAS transfer Device and all historical file access, security: [{ sessionCookie: [] }], parameters: [{ in: path, name: id, required: true, schema: { type: string } }], responses: { '200': { description: Transferred }, '409': { description: Preview stale } } }
+  /recording-automation/{action}:
+    post:
+      summary: Preview an analysis or send an existing preview through the local automation runner
+      description: Requires a group administrator or system administrator session and HTTPS outside loopback. Preview processes one synced recording. Send requires the preview ID and explicit delivery settings.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { in: path, name: action, required: true, schema: { type: string, enum: [preview, send] } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - title: Preview
+                  type: object
+                  required: [recording_id, api_key, transcription_model, summary_model, output, language]
+                  properties:
+                    recording_id: { type: string }
+                    api_key: { type: string, writeOnly: true }
+                    transcription_model: { type: string }
+                    summary_model: { type: string }
+                    output: { type: string, enum: [meeting, summary, study] }
+                    language: { type: string, enum: [en, zh-CN] }
+                - title: Send
+                  type: object
+                  required: [recording_id, preview_id, recipient, token, version, phone_id, template, template_language]
+                  properties:
+                    recording_id: { type: string }
+                    preview_id: { type: string }
+                    recipient: { type: string }
+                    token: { type: string, writeOnly: true }
+                    version: { type: string }
+                    phone_id: { type: string }
+                    template: { type: string }
+                    template_language: { type: string }
+      responses:
+        '200': { description: Preview result or delivery acknowledgement }
+        '400': { description: Invalid automation settings }
+        '403': { description: HTTPS required for a non-loopback request }
+        '404': { description: Recording or preview missing or unauthorized }
+        '503': { description: Automation runner unavailable or delivery not confirmed }
   /files:
     get:
       summary: List files through current Device ownership with stable scoped cursors
       security: [{ sessionCookie: [] }, { groupToken: [] }]
       parameters:
-        - { in: query, name: status, schema: { type: string } }
+        - { in: query, name: status, description: 'pending, syncing, synced or failed; failed also matches identity conflicts', schema: { type: string, enum: [pending, syncing, synced, failed, identity_conflict] } }
         - { in: query, name: attention, description: Exclude recordings belonging to devices with muted operator attention, schema: { type: string, enum: [active] } }
         - { in: query, name: deletion_status, description: Non-active values require System Admin, schema: { type: string, enum: [active, requested, failed, object_deleted] } }
         - { in: query, name: device_id, schema: { type: string } }
+        - { in: query, name: group_id, description: Filter by the device's current group within the caller's access, schema: { type: string, minLength: 1, maxLength: 128 } }
         - { in: query, name: attribute, schema: { type: integer, minimum: 0, maximum: 2 } }
         - { in: query, name: from, schema: { type: string, format: date-time } }
         - { in: query, name: to, schema: { type: string, format: date-time } }
+        - { in: query, name: recorded_after, description: Inclusive device session time in Unix milliseconds, schema: { type: integer, format: int64 } }
+        - { in: query, name: recorded_before, description: Exclusive device session time in Unix milliseconds, schema: { type: integer, format: int64 } }
+        - { in: query, name: sort, description: Duration sorts place unknown durations last, schema: { type: string, enum: [received_desc, recorded_desc, recorded_asc, duration_desc, duration_asc], default: received_desc } }
         - { in: query, name: search, schema: { type: string, maxLength: 128 } }
         - { in: query, name: cursor, schema: { type: string } }
         - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 100 } }
@@ -1204,7 +1293,7 @@ paths:
       summary: Check local MCP quick setup availability, can_install for local system administrators, and fixed read-only scopes
       security: [{ sessionCookie: [] }]
       responses:
-        '200': { description: Availability and metadata reader scopes }
+        '200': { description: Availability, metadata reader scopes, canonical MCP URL, and connection names by access level }
     post:
       summary: Prepare or reuse an owner-only local MCP connection without returning its token
       security: [{ sessionCookie: [] }]
@@ -1218,7 +1307,7 @@ paths:
               required: [group_id, client]
               properties:
                 group_id: { type: string }
-                client: { type: string, enum: [openclaw, codex, claude, generic] }
+                client: { type: string, enum: [openclaw, codex, claude, claude_code, deepseek_harness, workbuddy, generic] }
                 access: { type: string, enum: [metadata, recordings], default: metadata }
                 consent: { type: boolean, description: Must be true for recordings access. A separate credential is created; existing metadata credentials are not widened. }
                 install: { type: boolean, default: false, description: Only local system administrators may install Codex configuration. Runs an authenticated MCP handshake and preserves conflicting entries. }

@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@caitun/lc3": "1.0.0",
     "@voicecan/connector-runtime": "1.0.0",
     "@voicecan/contracts": "1.0.0",
     "@voicecan/server-client": "1.0.0"

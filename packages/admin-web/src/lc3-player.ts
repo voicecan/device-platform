@@ -1,6 +1,6 @@
-import { LC3Decoder } from '@caitun/lc3';
-import wasmUrl from '@caitun/lc3/wasm/lc3-wasm.wasm?url';
-import { parseLc3Header, type Lc3Header } from './lc3-format.js';
+import type { LC3Decoder } from '@caitun/lc3';
+import type { Lc3Header } from './lc3-format.js';
+import { createLc3Decoders, fetchLc3Header, readLc3Frames } from './lc3-stream.js';
 
 const BATCH_FRAMES = 10;
 const MAX_LEAD_SECONDS = 0.75;
@@ -14,64 +14,6 @@ export type Lc3PlayerSnapshot = {
 };
 
 type Listener = (snapshot: Lc3PlayerSnapshot) => void;
-
-function contentPath(fileId: string): string {
-  return `/api/v1/files/${encodeURIComponent(fileId)}/content`;
-}
-
-function parseContentRange(value: string | null): number | null {
-  const match = value ? /^bytes\s+\d+-\d+\/(\d+)$/i.exec(value.trim()) : null;
-  return match ? Number(match[1]) : null;
-}
-
-export async function fetchLc3Header(fileId: string, signal?: AbortSignal): Promise<Lc3Header> {
-  const response = await fetch(contentPath(fileId), {
-    headers: { accept: 'application/octet-stream', range: 'bytes=0-255' },
-    ...(signal ? { signal } : {}),
-  });
-  if (!response.ok) throw new Error(response.status === 401 ? 'Authentication required.' : `Audio request failed (HTTP ${response.status}).`);
-  if (response.status !== 206) throw new Error('Audio range requests are not supported.');
-  const fileSize = parseContentRange(response.headers.get('content-range'));
-  if (!fileSize) throw new Error('Audio size is unavailable.');
-  return parseLc3Header(new Uint8Array(await response.arrayBuffer()), fileSize);
-}
-
-class ByteReader {
-  readonly #reader: ReadableStreamDefaultReader<Uint8Array>;
-  #chunks: Uint8Array[] = [];
-  #offset = 0;
-
-  constructor(reader: ReadableStreamDefaultReader<Uint8Array>) {
-    this.#reader = reader;
-  }
-
-  async readExact(length: number): Promise<Uint8Array | null> {
-    const output = new Uint8Array(length);
-    let filled = 0;
-    while (filled < length) {
-      if (this.#chunks.length === 0) {
-        const { value, done } = await this.#reader.read();
-        if (done) return null;
-        if (value?.byteLength) this.#chunks.push(value);
-        continue;
-      }
-      const chunk = this.#chunks[0]!;
-      const available = Math.min(length - filled, chunk.byteLength - this.#offset);
-      output.set(chunk.subarray(this.#offset, this.#offset + available), filled);
-      filled += available;
-      this.#offset += available;
-      if (this.#offset >= chunk.byteLength) {
-        this.#chunks.shift();
-        this.#offset = 0;
-      }
-    }
-    return output;
-  }
-
-  async cancel(): Promise<void> {
-    try { await this.#reader.cancel(); } catch { /* the stream may already be closed */ }
-  }
-}
 
 function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -93,6 +35,9 @@ export class Lc3RecordingPlayer {
   #header: Lc3Header | null = null;
   #context: AudioContext | null = null;
   #decoders: LC3Decoder[] | null = null;
+  #decoderPromise: Promise<LC3Decoder[]> | null = null;
+  #preparation: AbortController | null = null;
+  #scheduledSeconds = 0;
   #abort: AbortController | null = null;
   #sources = new Set<AudioBufferSourceNode>();
   #ticker: ReturnType<typeof globalThis.setInterval> | null = null;
@@ -126,7 +71,7 @@ export class Lc3RecordingPlayer {
   #currentPosition(): number {
     if (!this.#context || !this.#snapshot.playing || this.#playbackStartContextTime <= 0) return this.#position;
     const elapsed = Math.max(0, this.#context.currentTime - this.#playbackStartContextTime);
-    return Math.min(this.#snapshot.duration, this.#positionAtStart + elapsed);
+    return Math.min(this.#snapshot.duration, this.#positionAtStart + this.#scheduledSeconds, this.#positionAtStart + elapsed);
   }
 
   async #ensureContext(): Promise<AudioContext> {
@@ -140,62 +85,62 @@ export class Lc3RecordingPlayer {
     return this.#context;
   }
 
-  async #ensureDecoders(header: Lc3Header): Promise<LC3Decoder[]> {
-    if (this.#decoders) return this.#decoders;
-    this.#decoders = await Promise.all(Array.from({ length: header.channels }, () => LC3Decoder.create({
-      sampleRate: header.sampleRate,
-      frameDurationUs: header.frameDurationUs,
-      bitrate: header.bitrate / header.channels,
-      frameBytes: header.frameBytes,
-      locateFile: () => wasmUrl,
-    })));
-    return this.#decoders;
+  #ensureDecoders(header: Lc3Header): Promise<LC3Decoder[]> {
+    if (this.#decoders) return Promise.resolve(this.#decoders);
+    this.#decoderPromise ??= createLc3Decoders(header).then((decoders) => {
+      if (this.#closed) for (const decoder of decoders) decoder.close();
+      else this.#decoders = decoders;
+      return decoders;
+    }).finally(() => { this.#decoderPromise = null; });
+    return this.#decoderPromise;
   }
+
   async prepare(): Promise<void> {
-    if (this.#closed || this.#header) return;
+    if (this.#closed || this.#header || this.#preparation) return;
+    const preparation = new AbortController();
+    this.#preparation = preparation;
     try {
-      const header = await fetchLc3Header(this.#fileId);
-      if (!this.#closed && !this.#header) {
+      const header = await fetchLc3Header(this.#fileId, preparation.signal);
+      if (!preparation.signal.aborted && !this.#header) {
         this.#header = header;
         this.#emit({ duration: header.durationSeconds });
       }
-    } catch { /* play will surface the actionable error */ }
+    } catch { /* The Play action displays the error. */ }
+    finally { this.#preparation = null; }
   }
 
   async play(): Promise<void> {
     if (this.#closed || this.#snapshot.playing || this.#snapshot.loading) return;
-    if (this.#snapshot.error) this.#emit({ error: '' });
-    this.#emit({ loading: true });
+    const abort = new AbortController();
+    const generation = ++this.#generation;
+    this.#abort = abort;
+    this.#preparation?.abort();
+    this.#emit({ loading: true, error: '' });
     try {
       const context = await this.#ensureContext();
-      if (!this.#header) this.#header = await fetchLc3Header(this.#fileId, this.#abort?.signal);
-      const header = this.#header;
+      abort.signal.throwIfAborted();
+      const header = this.#header ?? await fetchLc3Header(this.#fileId, abort.signal);
+      abort.signal.throwIfAborted();
+      this.#header = header;
       const decoders = await this.#ensureDecoders(header);
-      if (this.#closed) return;
+      abort.signal.throwIfAborted();
       const duration = header.durationSeconds;
       if (this.#position >= duration - 1e-3) this.#position = 0;
-      const frameDurationSeconds = header.frameDurationUs / 1_000_000;
-      const startFrame = Math.min(header.frameCount, Math.floor(this.#position / frameDurationSeconds));
-      this.#position = startFrame * frameDurationSeconds;
+      const frameSeconds = header.frameDurationUs / 1_000_000;
+      const startFrame = Math.floor(this.#position / frameSeconds);
+      this.#position = startFrame * frameSeconds;
       this.#positionAtStart = this.#position;
-      this.#playbackStartContextTime = 0;
-      this.#nextStartTime = 0;
-      this.#streamEnded = false;
-      this.#abort = new AbortController();
-      const generation = ++this.#generation;
-      this.#emit({ playing: true, loading: false, duration, position: this.#position, error: '' });
+      this.#scheduledSeconds = 0;
+      this.#emit({ playing: true, loading: false, duration, position: this.#position });
       this.#startTicker();
-      void this.#stream(generation, startFrame, decoders, context).catch((cause) => {
-        if (this.#closed || generation !== this.#generation || this.#abort?.signal.aborted) return;
-        this.#fail(errorMessage(cause));
-      });
+      await this.#stream(generation, startFrame, header, decoders, context, abort.signal);
     } catch (cause) {
-      if (!this.#closed) this.#fail(errorMessage(cause));
+      if (!abort.signal.aborted && !this.#closed) this.#fail(errorMessage(cause));
     }
   }
 
   pause(): void {
-    if (!this.#snapshot.playing) return;
+    if (!this.#snapshot.playing && !this.#snapshot.loading) return;
     this.#position = this.#currentPosition();
     this.#stopPlayback();
     this.#emit({ playing: false, loading: false, position: this.#position });
@@ -205,7 +150,7 @@ export class Lc3RecordingPlayer {
     const duration = this.#snapshot.duration;
     if (!Number.isFinite(seconds) || duration <= 0) return;
     const next = Math.max(0, Math.min(duration, seconds));
-    if (this.#snapshot.playing) {
+    if (this.#snapshot.playing || this.#snapshot.loading) {
       this.#stopPlayback();
       this.#position = next;
       this.#emit({ playing: false, loading: false, position: next });
@@ -219,6 +164,7 @@ export class Lc3RecordingPlayer {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#preparation?.abort();
     this.#stopPlayback();
     for (const decoder of this.#decoders ?? []) decoder.close();
     this.#decoders = null;
@@ -263,55 +209,22 @@ export class Lc3RecordingPlayer {
     this.#emit({ playing: false, loading: false, position: this.#position, error: message });
   }
 
-  async #stream(generation: number, startFrame: number, decoders: LC3Decoder[], context: AudioContext): Promise<void> {
-    const header = this.#header;
-    const signal = this.#abort?.signal;
-    if (!header || !signal) return;
-    const offset = header.dataOffset + startFrame * (header.blockBytes + 2);
-    const response = await fetch(contentPath(this.#fileId), {
-      headers: { accept: 'application/octet-stream', range: `bytes=${offset}-` },
-      signal,
-    });
-    if (!response.ok) throw new Error(response.status === 401 ? 'Authentication required.' : `Audio request failed (HTTP ${response.status}).`);
-    if (response.status !== 206 || !response.body) throw new Error('Audio range requests are not supported.');
-    const reader = new ByteReader(response.body.getReader());
-    let index = startFrame;
+  async #stream(generation: number, startFrame: number, header: Lc3Header, decoders: LC3Decoder[], context: AudioContext, signal: AbortSignal): Promise<void> {
     let batch: Float32Array[][] = [];
-    try {
-      while (index < header.frameCount) {
-        const lengthBytes = await reader.readExact(2);
-        if (!lengthBytes) break;
-        const blockLength = lengthBytes[0]! | (lengthBytes[1]! << 8);
-        if (blockLength === 0) break;
-        if (blockLength < header.frameBytes * header.channels) throw new Error('LC3 frame is truncated.');
-        const block = await reader.readExact(blockLength);
-        if (!block) break;
-        const frame = Array.from({ length: header.channels }, (_, channel) => decoders[channel]!.decode(block.subarray(channel * header.frameBytes, (channel + 1) * header.frameBytes)));
-        batch.push(frame);
-        index += 1;
-        if (batch.length >= BATCH_FRAMES || index >= header.frameCount) {
-          await this.#scheduleBatch(generation, batch, header, context);
-          batch = [];
-          if (this.#nextStartTime - context.currentTime > MAX_LEAD_SECONDS) await abortableDelay(100, signal);
-        }
-        if (generation !== this.#generation) return;
-      }
-      if (batch.length > 0) await this.#scheduleBatch(generation, batch, header, context);
-      this.#streamEnded = true;
-      if (this.#nextStartTime === 0) this.#finishEmpty();
-    } finally {
-      await reader.cancel();
+    for await (const frame of readLc3Frames(this.#fileId, header, decoders, signal, startFrame)) {
+      if (generation !== this.#generation) return;
+      batch.push(frame);
+      if (batch.length < BATCH_FRAMES) continue;
+      this.#scheduleBatch(batch, header, context);
+      batch = [];
+      while (this.#nextStartTime - context.currentTime > MAX_LEAD_SECONDS) await abortableDelay(100, signal);
     }
+    if (generation !== this.#generation) return;
+    if (batch.length > 0) this.#scheduleBatch(batch, header, context);
+    this.#streamEnded = true;
   }
 
-  #finishEmpty(): void {
-    this.#position = 0;
-    this.#stopPlayback();
-    this.#emit({ playing: false, loading: false, position: 0 });
-  }
-
-  async #scheduleBatch(generation: number, batch: Float32Array[][], header: Lc3Header, context: AudioContext): Promise<void> {
-    if (generation !== this.#generation || this.#closed || batch.length === 0) return;
+  #scheduleBatch(batch: Float32Array[][], header: Lc3Header, context: AudioContext): void {
     const length = batch.length * header.frameSamples;
     const buffer = context.createBuffer(header.channels, length, header.sampleRate);
     for (let channel = 0; channel < header.channels; channel += 1) {
@@ -329,10 +242,12 @@ export class Lc3RecordingPlayer {
     const startAt = this.#nextStartTime > context.currentTime
       ? this.#nextStartTime
       : context.currentTime + 0.05;
-    if (this.#playbackStartContextTime === 0) {
+    if (this.#nextStartTime <= context.currentTime) {
+      this.#positionAtStart += this.#scheduledSeconds;
+      this.#scheduledSeconds = 0;
       this.#playbackStartContextTime = startAt;
-      this.#positionAtStart = this.#position;
     }
+    this.#scheduledSeconds += buffer.duration;
     source.onended = () => this.#sources.delete(source);
     this.#sources.add(source);
     source.start(startAt);

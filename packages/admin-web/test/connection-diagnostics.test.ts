@@ -13,7 +13,30 @@ test('diagnostics retain only an approved code, never arbitrary credential-beari
 test('stale Bluetooth pairing points the operator back to the system Bluetooth settings', () => {
   assert.equal(connectionErrorCode(new Error('BLUETOOTH_PAIRING_STALE')), 'BLUETOOTH_PAIRING_STALE');
   assert.match(connectionAdvice('BLUETOOTH_PAIRING_STALE'), /Bluetooth settings/);
-  assert.match(connectionAdvice('GATT_DISCONNECTED_DURING_SERVICE_DISCOVERY'), /Bluetooth settings/);
+  assert.match(connectionAdvice('GATT_DISCONNECTED_DURING_SERVICE_DISCOVERY'), /awake and nearby/);
+  assert.doesNotMatch(connectionAdvice('GATT_DISCONNECTED_DURING_SERVICE_DISCOVERY'), /forget|binding mode/);
+});
+
+test('known connection errors keep their stage-specific guidance for an already-bound device', () => {
+  for (const code of ['GATT_CONNECTION_FAILED', 'GATT_NOTIFICATION_SETUP_TIMEOUT', 'GATT_NOTIFICATIONS_FAILED', 'GATT_CHARACTERISTIC_DISCOVERY_FAILED']) {
+    assert.equal(connectionErrorCode({ code, message: 'NetworkError: Connection attempt failed' }), code);
+    assert.doesNotMatch(connectionAdvice(code), /binding mode|binding flow|pairing mode/);
+  }
+  assert.match(connectionAdvice('GATT_CONNECTION_FAILED'), /already bound|binding remains unchanged/i);
+  assert.match(connectionAdvice('BLE_DEVICE_MISMATCH'), /selected Bluetooth device/i);
+  assert.match(connectionAdvice('AUTHENTICATION_FAILED'), /credential/i);
+});
+
+test('permission, capability, device and server failures do not share misleading advice', () => {
+  assert.match(connectionAdvice('WEB_BLUETOOTH_UNSUPPORTED'), /does not support Web Bluetooth/);
+  assert.match(connectionAdvice('BLUETOOTH_PERMISSION_DENIED'), /permission/);
+  assert.doesNotMatch(connectionAdvice('BLUETOOTH_PERMISSION_DENIED'), /does not support/);
+  assert.match(connectionAdvice('GATT_OPERATION_TIMEOUT'), /device did not respond/);
+  assert.match(connectionAdvice('TIMEOUT'), /connection step timed out/);
+  assert.match(connectionAdvice('DEVICE_WIFI_NOT_CONNECTED'), /did not confirm a Wi-Fi connection/);
+  assert.doesNotMatch(connectionAdvice('DEVICE_WIFI_NOT_CONNECTED'), /wrong password|incorrect password/);
+  assert.match(connectionAdvice('CSRF_FAILED'), /session/);
+  assert.match(connectionAdvice('BINDING_SESSION_REQUIRED'), /binding task/);
 });
 test('progress preserves completed steps as the next step begins', () => {
   const events = advanceConnection(advanceConnection([], 'backup', 1), 'select_device', 2);

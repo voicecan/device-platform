@@ -50,8 +50,9 @@ export function requireScope(context: AccessContext, scope: string): void {
   if (!context.scopes.has(scope)) throw new AccessDeniedError();
 }
 
-// A Group viewer may obtain short-lived links to read a recording, but cannot
-// mutate devices, retry transfers, revoke grants, or mint integration credentials.
+// A Group viewer may obtain short-lived links to read a recording and may mint
+// credentials capped to these read-only scopes, but cannot mutate devices, retry
+// transfers, revoke grants, or mint write-capable integration credentials.
 export const GROUP_VIEWER_SCOPES: ReadonlySet<string> = new Set([
   'devices:read', 'commands:read', 'recordings:read', 'files:read',
   'recordings:download_link:create', 'events:read',

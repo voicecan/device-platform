@@ -224,8 +224,7 @@ Voicecan Device Platform is installed and healthy.
 The service listens on loopback by default. On a remote host, use an SSH tunnel
 or put an audited HTTPS/WSS reverse proxy in front of it.
 
-After opening Admin, retrieve the one-time setup token only when needed:
-  cd '$install_dir' && docker compose --project-name '$project' --file deploy/docker-compose.yml exec device-server sh -c 'cat /data/setup-token'
+Open Admin and create the first administrator before exposing the service.
 
 View logs:
   cd '$install_dir' && docker compose --project-name '$project' --file deploy/docker-compose.yml logs --follow device-server

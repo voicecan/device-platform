@@ -85,6 +85,53 @@ test('unexpected browser selection failures preserve the concrete error', async 
   }
 });
 
+test('a failed GATT connection to a previously selected device does not ask to bind it again', async () => {
+  const device = Object.assign(new EventTarget(), {
+    gatt: {
+      connected: false,
+      disconnect: () => undefined,
+      connect: async () => { throw new DOMException('Connection Error: Connection attempt failed.', 'NetworkError'); },
+    },
+  });
+  const factory = new WebBluetoothTransportFactory({
+    serviceUuid: '00001a10-0000-1000-8000-00805f9b34fb',
+    writeCharacteristicUuid: '00002dd1-0000-1000-8000-00805f9b34fb',
+    notifyCharacteristicUuid: '00002dd0-0000-1000-8000-00805f9b34fb',
+    connectionRetryDelayMs: 0,
+  });
+  await assert.rejects(factory.connectDevice(device), (error: unknown) => {
+    assert.ok(error instanceof DeviceSdkError);
+    assert.equal(error.code, 'GATT_CONNECTION_FAILED');
+    assert.match(error.message, /keep the device awake and nearby/i);
+    assert.match(error.message, /Macs.*forget it in system Bluetooth settings.*try again in the browser/);
+    assert.doesNotMatch(error.message, /binding mode|pairing mode|bind it again/i);
+    assert.match(error.message, /NetworkError: Connection Error: Connection attempt failed\./);
+    return true;
+  });
+});
+
+test('a characteristic read error is not reported as a missing characteristic', async () => {
+  const server = {
+    connected: true,
+    disconnect: () => undefined,
+    connect: async () => server,
+    getPrimaryService: async () => ({ getCharacteristic: async () => { throw new DOMException('GATT operation failed', 'NotSupportedError'); } }),
+  };
+  const device = Object.assign(new EventTarget(), { gatt: server });
+  const factory = new WebBluetoothTransportFactory({
+    serviceUuid: '00001a10-0000-1000-8000-00805f9b34fb',
+    writeCharacteristicUuid: '00002dd1-0000-1000-8000-00805f9b34fb',
+    notifyCharacteristicUuid: '00002dd0-0000-1000-8000-00805f9b34fb',
+    postConnectDelayMs: 0,
+  });
+  await assert.rejects(factory.connectDevice(device), (error: unknown) => {
+    assert.ok(error instanceof DeviceSdkError);
+    assert.equal(error.code, 'GATT_CHARACTERISTIC_DISCOVERY_FAILED');
+    assert.match(error.message, /NotSupportedError: GATT operation failed/);
+    return true;
+  });
+});
+
 test('notification failures preserve the browser GATT error', async () => {
   const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   let disconnects = 0;
@@ -115,7 +162,7 @@ test('notification failures preserve the browser GATT error', async () => {
     await assert.rejects(transport.requestDevice(), (error: unknown) => {
       assert.ok(error instanceof DeviceSdkError);
       assert.equal(error.code, 'GATT_NOTIFICATIONS_FAILED');
-      assert.equal(error.message, 'Bluetooth notifications could not be enabled on the selected device.\nNotSupportedError: GATT operation not permitted');
+      assert.equal(error.message, 'Bluetooth notifications could not be enabled on the selected device. Reconnect and retry; if this persists, check browser and device firmware compatibility.\nNotSupportedError: GATT operation not permitted');
       assert.ok(error.cause instanceof DOMException);
       return true;
     });
@@ -328,8 +375,8 @@ test('persistent service discovery disconnect reports an actionable error', asyn
       assert.ok(error instanceof DeviceSdkError);
       assert.equal(error.code, 'GATT_DISCONNECTED_DURING_SERVICE_DISCOVERY');
       assert.match(error.message, /^The Bluetooth connection ended while discovering the Voicecan service\./);
-      assert.match(error.message, /recently unbound or re-bound/);
-      assert.match(error.message, /Bluetooth settings/);
+      assert.match(error.message, /awake and nearby/);
+      assert.doesNotMatch(error.message, /binding mode|Bluetooth settings/);
       return true;
     });
     assert.equal(connects, 2);
@@ -362,7 +409,8 @@ test('a stale operating-system pairing asks the operator to re-pair', async () =
     await assert.rejects(factory.requestDevice(), (error: unknown) => {
       assert.ok(error instanceof DeviceSdkError);
       assert.equal(error.code, 'BLUETOOTH_PAIRING_STALE');
-      assert.match(error.message, /remove or forget the device, pair it again/);
+      assert.match(error.message, /Bluetooth pairing or access was rejected/);
+      assert.match(error.message, /server binding/);
       return true;
     });
   } finally {

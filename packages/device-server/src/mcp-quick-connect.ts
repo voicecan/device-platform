@@ -1,4 +1,4 @@
-import { clientConfiguration, quickMcpClients, type QuickMcpClient } from './mcp-client-config.js';
+import { clientConfiguration, mcpServerName, quickMcpClients, type QuickMcpClient } from './mcp-client-config.js';
 import { installCodexMcp, verifyLocalMcp } from './mcp-local-install.js';
 import { mkdir, readFile, writeFile, access, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -16,6 +16,7 @@ const runner = fileURLToPath(new URL('../dist/mcp-local-runner.js', import.meta.
 export function registerQuickMcpRoutes(deps: Pick<OpenPlatformDependencies, 'app' | 'db' | 'config' | 'resolveAccess' | 'audit'> & { service: OpenPlatformService }): void {
   const { app, config, db, service, resolveAccess, audit } = deps;
   const pending = new Map<string, Promise<LocalPlan>>();
+  const mcpEndpoint = () => new URL('/mcp', config.publicBaseUrl);
   const available = async (): Promise<boolean> => {
     if (!loopback(new URL(config.publicBaseUrl).hostname)) return false;
     try { await access(runner); await access(new URL('../../device-mcp/dist/index.js', import.meta.url)); return true; }
@@ -25,7 +26,16 @@ export function registerQuickMcpRoutes(deps: Pick<OpenPlatformDependencies, 'app
     const context = await resolveAccess(request);
     if (context.actorType !== 'user') throw new AccessDeniedError();
     reply.header('cache-control', 'private, no-store');
-    return { success: true, code: '', message: 'success', data: { available: loopback(request.ip) && await available(), can_install: context.isSystemAdmin && loopback(request.ip) && await available(), scopes: metadataScopes, mcp_url: new URL('/mcp', config.publicBaseUrl).href }, request_id: request.id };
+    const localAvailable = loopback(request.ip) && await available();
+    const endpoint = mcpEndpoint();
+    return {
+      success: true, code: '', message: 'success', request_id: request.id,
+      data: {
+        available: localAvailable, can_install: context.isSystemAdmin && localAvailable,
+        scopes: metadataScopes, mcp_url: endpoint.href,
+        server_names: { metadata: mcpServerName(endpoint, 'metadata'), recordings: mcpServerName(endpoint, 'recordings') },
+      },
+    };
   });
   app.post('/api/v1/open-platform/mcp-quick-connect', async (request, reply) => {
     const context = await resolveAccess(request, true);
@@ -37,10 +47,10 @@ export function registerQuickMcpRoutes(deps: Pick<OpenPlatformDependencies, 'app
     if (body.install !== undefined && typeof body.install !== 'boolean') throw new OpenPlatformError(400, 'INVALID_REQUEST', 'install must be a boolean');
     if (body.install && (body.client !== 'codex' || !context.isSystemAdmin)) throw new AccessDeniedError();
     const accessLevel = body.access ?? 'metadata';
-    if (!['metadata', 'recordings'].includes(String(accessLevel))) throw new OpenPlatformError(400, 'INVALID_REQUEST', 'Choose a supported access level');
+    if (accessLevel !== 'metadata' && accessLevel !== 'recordings') throw new OpenPlatformError(400, 'INVALID_REQUEST', 'Choose a supported access level');
     if (accessLevel === 'recordings' && body.consent !== true) throw new OpenPlatformError(400, 'RECORDING_CONSENT_REQUIRED', 'Confirm access to recording content');
     const scopes = accessLevel === 'recordings' ? [...metadataScopes, 'recordings:download_link:create', 'recordings:download_link:revoke'] : metadataScopes;
-    const serverName = accessLevel === 'recordings' ? 'voicecan_elio_recordings' : 'voicecan_elio';
+    const serverName = mcpServerName(mcpEndpoint(), accessLevel);
     const groupId = body.group_id;
     requireGroupAdmin(context, groupId);
     if (!await db.get('SELECT id FROM user_groups WHERE id=?', [groupId])) throw new AccessDeniedError();
@@ -88,6 +98,6 @@ export function registerQuickMcpRoutes(deps: Pick<OpenPlatformDependencies, 'app
     let installation: string | null = null; let verifiedTools: number | null = null;
     if (body.install) { verifiedTools = await verifyLocalMcp(entry); installation = await installCodexMcp(entry, undefined, serverName); await audit(request, context, 'open_platform.mcp_installed', 'open_platform_application', plan.application_id, groupId, 'Local Codex configuration verified'); }
     reply.header('cache-control', 'private, no-store');
-    return { success: true, code: '', message: 'success', data: { ...plan, installation, verified_tools: verifiedTools, scopes, client, access: accessLevel, ...generated, config: { mcpServers: { [serverName]: entry } } }, request_id: request.id };
+    return { success: true, code: '', message: 'success', data: { ...plan, installation, verified_tools: verifiedTools, scopes, client, access: accessLevel, ...generated, config: { mcpServers: { [generated.server_name]: entry } } }, request_id: request.id };
   });
 }

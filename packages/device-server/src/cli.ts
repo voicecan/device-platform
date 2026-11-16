@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { buildServer, readSetupToken } from './app.js';
+import { buildServer } from './app.js';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -18,6 +18,7 @@ import { applyProfileEnvironment, defaultProfileConfig, ensureProfileConfig, get
 import { installService, serviceLogCommand, serviceStatus, startService, stopService, uninstallService } from './service-manager.js';
 import { localAdminRequest } from './local-admin-client.js';
 import { runAdminMcp } from './admin-mcp.js';
+import { seedDemo } from './demo.js';
 import { clientConfiguration, quickMcpClients, type QuickMcpClient } from './mcp-client-config.js';
 import { runLocalCredentialMcp } from './mcp-local-runner.js';
 
@@ -30,6 +31,7 @@ Usage:
   voicecan-device service install|start|stop|restart|status|logs|uninstall
   voicecan-device config path|list|get|set|unset|validate
   voicecan-device migrate                                   Run database migrations explicitly
+  voicecan-device demo seed                                 Seed an offline, dedicated SQLite Demo
   voicecan-device doctor                                    Check a running installation
   voicecan-device setup status|open
   voicecan-device device bind prepare|status|wait
@@ -37,7 +39,6 @@ Usage:
   voicecan-device mcp connect|print-config|run
   voicecan-device admin-mcp stdio
   voicecan-device capabilities
-  voicecan-device show-setup-token                          Print the temporary first-run token
 
 Common options:
   --profile <name>          Select an isolated installation profile (default: default)
@@ -83,20 +84,22 @@ async function waitForReady(baseUrl: string, timeoutMs = 30_000): Promise<void> 
   throw new CliError('SERVICE_READINESS_TIMEOUT', `Service did not become ready at ${baseUrl}: ${lastError}`, 6);
 }
 
-async function serve(command: 'serve' | 'init', mode: OutputMode, profile: string): Promise<void> {
+async function serve(command: 'serve' | 'init', mode: OutputMode): Promise<void> {
   const config = await loadConfig();
   const server = await buildServer(config);
   const setupResponse = await server.inject({ method: 'GET', url: '/api/v1/setup/status' });
   const setupPending = (setupResponse.json() as { data?: { status?: string } }).data?.status === 'setup_pending';
-  const setupTokenAvailable = setupPending ? Boolean(config.databaseDriver === 'postgres' ? config.bootstrapSetupToken : await readSetupToken(config)) : false;
-  if (setupPending && !setupTokenAvailable) throw new CliError('SETUP_TOKEN_UNAVAILABLE', 'Setup is pending but no setup token is available', 5);
   await server.listen({ host: config.host, port: config.port });
   const adminUrl = new URL('/admin', config.publicBaseUrl).href;
   const deviceWsUrl = resolveDeviceWsUrl({ ...(config.deviceWssUrl ? { configured: config.deviceWssUrl } : {}), advertiseHost: config.deviceAdvertiseHost, port: config.port });
   if (mode === 'json') {
     process.stderr.write(`Voicecan Device Server is ready at ${config.publicBaseUrl}\n`);
   } else {
-    process.stdout.write(formatStartupSummary({ adminUrl, deviceWsUrl, detailedLogPath: config.logFileEnabled ? resolve(config.logDirectory, 'device-server.log') : null, dataDirectory: config.dataDir, ...(setupPending ? { showSetupTokenCommand: `voicecan-device show-setup-token --profile ${profile}` } : {}), ...(setupPending && config.databaseDriver === 'sqlite' ? { setupTokenPath: resolve(config.dataDir, 'setup-token') } : {}), ...(setupPending && config.databaseDriver === 'postgres' ? { setupTokenSource: 'VOICECAN_SETUP_TOKEN (external secret)' } : {}) }));
+    process.stdout.write(formatStartupSummary({
+      adminUrl, deviceWsUrl, setupPending,
+      detailedLogPath: config.logFileEnabled ? resolve(config.logDirectory, 'device-server.log') : null,
+      dataDirectory: config.dataDir,
+    }));
   }
   if (command === 'init' && !process.argv.includes('--no-open')) openBrowser(adminUrl);
   let stopping = false;
@@ -197,7 +200,7 @@ async function onboard(args: string[], profile: string, mode: OutputMode, alias:
   await writeProfileConfig(profileConfig);
   applyProfileEnvironment(profileConfig);
   const config = await databaseMigrate();
-  if (foreground) { await serve('init', mode, profile); return; }
+  if (foreground) { await serve('init', mode); return; }
   const paths = profilePaths(profile);
   const installed = await installService(paths, profileConfig);
   if (installed.degraded) throw new CliError('SERVICE_MANAGER_UNAVAILABLE', installed.detail ?? 'The service definition was written but the service manager is unavailable', 6, installed);
@@ -239,16 +242,13 @@ async function deviceCommand(args: string[], config: Awaited<ReturnType<typeof l
   if (operation === 'prepare') {
     const groupId = flagValue(args, '--group') ?? (hasFlag(args, '--dry-run') ? '<group-id>' : await selectedGroup(config, args));
     const requestedServerUrl = flagValue(args, '--server-url');
-    const deviceWsUrl = requestedServerUrl && requestedServerUrl !== 'auto'
-      ? requestedServerUrl
-      : resolveDeviceWsUrl({ ...(config.deviceWssUrl ? { configured: config.deviceWssUrl } : {}), requestHost: new URL(config.publicBaseUrl).host, advertiseHost: config.deviceAdvertiseHost, port: config.port });
     const body = {
       group_id: groupId,
       allowed_origin: new URL(config.publicBaseUrl).origin,
       idempotency_key: flagValue(args, '--idempotency-key') ?? `cli-${randomUUID()}`,
       network_mode: flagValue(args, '--network') ?? 'existing',
       locale: flagValue(args, '--locale') ?? 'en',
-      device_ws_url: deviceWsUrl,
+      ...(requestedServerUrl && requestedServerUrl !== 'auto' ? { device_ws_url: requestedServerUrl } : {}),
       ...(flagValue(args, '--expected-sn') ? { expected_sn: flagValue(args, '--expected-sn') } : {}),
       ...(flagValue(args, '--display-name') ? { display_name: flagValue(args, '--display-name') } : {}),
     };
@@ -323,7 +323,7 @@ async function appCommand(args: string[], config: Awaited<ReturnType<typeof load
 
 function selectedQuickClient(args: string[]): QuickMcpClient {
   const client = flagValue(args, '--client') ?? 'generic';
-  if (!(quickMcpClients as readonly string[]).includes(client)) throw new CliError('MCP_CLIENT_UNSUPPORTED', 'Supported MCP clients: openclaw, codex, claude, workbuddy, generic', 3);
+  if (!(quickMcpClients as readonly string[]).includes(client)) throw new CliError('MCP_CLIENT_UNSUPPORTED', 'Supported MCP clients: ' + quickMcpClients.join(', '), 3);
   return client as QuickMcpClient;
 }
 
@@ -383,6 +383,7 @@ async function main(): Promise<void> {
     if (command === 'backup' && args[1] === 'restore' && args[2] && args[3]) { await restoreBackup(args[2], args[3]); writeSuccess({ command: 'backup.restore', profile, data: { target: resolve(args[3]) }, warnings: [], next_actions: [] }, mode, `Backup restored into new data directory: ${resolve(args[3])}`); return; }
     if (command === 'migrate') { const config = await databaseMigrate(); writeSuccess({ command, profile, data: { database: config.databaseDriver === 'postgres' ? 'PostgreSQL' : config.databaseFile }, warnings: [], next_actions: [] }, mode, `Database migrated: ${config.databaseDriver === 'postgres' ? 'PostgreSQL' : config.databaseFile}`); return; }
     const config = await loadConfig();
+    if (command === 'demo' && args[1] === 'seed') { await seedDemo(config); writeSuccess({ command: 'demo.seed', profile, data: { seeded: true }, warnings: [], next_actions: [] }, mode, 'Demo data ready; existing passwords preserved.'); return; }
     if (command === 'device') { await deviceCommand(args, config, profile, mode); return; }
     if (command === 'app') { await appCommand(args, config, profile, mode); return; }
     if (command === 'mcp') { await mcpCommand(args, config, profile, mode); return; }
@@ -391,8 +392,6 @@ async function main(): Promise<void> {
       writeSuccess({ command: 'setup.status', profile, data: payload, warnings: [], next_actions: [] }, mode, JSON.stringify(payload)); return;
     }
     if (command === 'setup' && args[1] === 'open') { const url = new URL('/admin', config.publicBaseUrl).href; openBrowser(url); writeSuccess({ command: 'setup.open', profile, data: { url, opened: true }, warnings: [], next_actions: [{ type: 'open_url', label: 'Complete trusted local setup', url, requires_user: true }] }, mode, url); return; }
-    if (command === 'show-setup-token-path') { if (config.databaseDriver !== 'sqlite') throw new CliError('SETUP_TOKEN_EXTERNAL', 'PostgreSQL setup token is supplied by VOICECAN_SETUP_TOKEN and has no local file path', 5); writeSuccess({ command, profile, data: { path: `${config.dataDir}/setup-token` }, warnings: [], next_actions: [] }, mode, `${config.dataDir}/setup-token`); return; }
-    if (command === 'show-setup-token') { const token = config.databaseDriver === 'postgres' ? config.bootstrapSetupToken : await readSetupToken(config); if (!token) throw new CliError('SETUP_TOKEN_UNAVAILABLE', 'Setup token is unavailable or setup is complete', 5); if (mode === 'json') throw new CliError('SECRET_OUTPUT_BLOCKED', 'Setup tokens are never returned in JSON output; use the trusted local setup page', 4); process.stdout.write(`${token}\n`); return; }
     if (command === 'doctor') {
       const [major, minor] = process.versions.node.split('.').map(Number); if (major !== 24 || (minor ?? 0) < 15) throw new CliError('NODE_VERSION_UNSUPPORTED', `Node.js >=24.15 <25 required; found ${process.version}`, 3);
       if (coreManifest.protocolAbi !== PROTOCOL_ABI || coreManifest.conformanceHash !== CONFORMANCE_HASH) throw new CliError('RUNTIME_CONTRACT_MISMATCH', 'Protocol runtime manifest does not match the server contract', 6);
@@ -406,7 +405,7 @@ async function main(): Promise<void> {
     if (command === 'backup' && args[1] === 'verify' && args[2]) { await verifyBackup(args[2]); writeSuccess({ command: 'backup.verify', profile, data: { path: resolve(args[2]) }, warnings: [], next_actions: [] }, mode, `Backup verified: ${resolve(args[2])}`); return; }
     if (command === 'users' && args[1] === 'set-password') { if (config.databaseDriver !== 'sqlite') throw new CliError('OFFLINE_PASSWORD_SQLITE_ONLY', 'Offline password recovery currently supports SQLite Edge only', 5); const username = flagValue(args, '--username'); if (!username || !hasFlag(args, '--password-stdin')) throw new CliError('INVALID_PASSWORD_COMMAND', 'Usage: users set-password --username <name> --password-stdin', 3); let password = ''; for await (const chunk of process.stdin) password += chunk; await setOfflinePassword(config, username, password.replace(/[\r\n]+$/, '')); writeSuccess({ command: 'users.set-password', profile, data: { username, sessions_revoked: true }, warnings: [], next_actions: [] }, mode, 'Password updated and sessions revoked.'); return; }
     if (command === 'keys' && args[1] === 'rotate') { if (config.databaseDriver !== 'sqlite' || config.externallyManagedKeys) throw new CliError('EXTERNAL_KEY_ROTATION_REQUIRED', 'Use the reviewed external-secret rewrap runbook for PostgreSQL or externally managed keys', 5); const version = await rotateMasterKey(config); writeSuccess({ command: 'keys.rotate', profile, data: { version }, warnings: [], next_actions: [] }, mode, `Master key rotated to version ${version}; retained old keys until a restore drill passes.`); return; }
-    if (command === 'serve') { await serve('serve', mode, profile); return; }
+    if (command === 'serve') { await serve('serve', mode); return; }
     throw new CliError('UNKNOWN_COMMAND', `Unknown command: ${command}`, 3);
   } catch (error) {
     process.exitCode = writeFailure(error, command, profile, mode);

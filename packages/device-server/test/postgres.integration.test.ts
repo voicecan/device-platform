@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { Pool } from 'pg';
+import { buildServer, type DeviceServerInstance } from '../src/app.js';
+import { loadConfig } from '../src/config.js';
 import { PostgresDatabase, migratePostgres } from '../src/postgres.js';
 import { SCHEMA_VERSION } from '../src/schema.js';
 
@@ -39,6 +44,27 @@ test('PostgreSQL migration and two-instance CAS/lease fencing', { skip: !connect
     await migratePostgres(connectionString!);
     const lifecycleColumns = await pool.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_name='recording_files' AND column_name IN ('legal_hold','deletion_status') ORDER BY column_name");
     assert.deepEqual(lifecycleColumns.rows.map((row) => row.column_name), ['deletion_status', 'legal_hold']);
+
+    const dataDir = await mkdtemp(join(tmpdir(), 'voicecan-pg-setup-'));
+    const setupServers: DeviceServerInstance[] = [];
+    try {
+      const config = await loadConfig({ VOICECAN_DATA_DIR: dataDir, VOICECAN_DATABASE_URL: connectionString!, VOICECAN_LOG_LEVEL: 'silent' });
+      setupServers.push(await buildServer(config));
+      setupServers.push(await buildServer(config));
+      const results = await Promise.all(setupServers.map((server, index) => server.inject({
+        method: 'POST',
+        url: '/api/v1/setup/admin',
+        payload: { username: `initial-admin-${index}`, password: 'fixture initial admin password' },
+      })));
+      const statuses = results.map((result) => result.statusCode);
+      assert.equal(statuses.filter((status) => status === 201).length, 1);
+      assert.ok(statuses.some((status) => status === 403 || status === 409));
+      assert.equal((await pool.query('SELECT id FROM users')).rowCount, 1);
+      assert.equal((await pool.query('SELECT id FROM user_groups')).rowCount, 1);
+    } finally {
+      await Promise.allSettled(setupServers.map((server) => server.close()));
+      await rm(dataDir, { recursive: true, force: true });
+    }
 
     const timestamp = new Date().toISOString();
     await first.batch([

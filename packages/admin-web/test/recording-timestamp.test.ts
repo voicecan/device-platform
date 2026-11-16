@@ -6,6 +6,7 @@ test('device session IDs decode as UTC Unix seconds', () => {
   assert.equal(sessionTimestamp(1_791_878_307)?.iso, '2026-10-13T07:58:27.000Z');
   assert.equal(sessionTimestamp(1_791_878_307_000)?.iso, '2026-10-13T07:58:27.000Z');
   assert.equal(sessionTimestamp(0), null);
+  assert.equal(sessionTimestamp(1), null);
   assert.equal(sessionTimestamp(Number.NaN), null);
 });
 

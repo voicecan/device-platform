@@ -1,83 +1,351 @@
-import { useEffect, useState } from 'react';
-import { RecordingProcessingHelp, RecordingUsePaths, RemoteMcpGuide } from './recording-use-paths.js';
-import { recordingTask } from './recording-task.js';
-import { ApiError } from './api-error.js';
+import { useContext, useEffect, useRef, useState } from 'react';
 import { api, errorMessage } from './api.js';
-import { Button, collectionOf, Field, Select } from './ui.js';
-import type { Translate } from './ui.js';
+import { errorCopy, LocaleContext, type Locale } from './i18n.js';
+import { readMcpConnectionStatus, type McpAccess, type McpConnectionStatus } from './mcp-connection-status.js';
+import { recordingVerificationTask } from './recording-task.js';
+import { aiClientNames, metadataScopes, otherAiClients, primaryAiClients, recordingScopes, RecordingTrial, remoteMcpAddress, RemoteToolSetup, type AiClient } from './recording-use-paths.js';
+import { Button, collectionOf, Field, Icon, type Translate } from './ui.js';
 
-type Plan = { installation?: string | null; verified_tools?: number | null; client: string; configuration: string; install_command: string | null; verify_command?: string | null; server_name: string; expires_at: string };
+type LocalPlan = {
+  configuration: string; install_command: string | null; verify_command?: string | null;
+  server_name: string; installation?: string | null; verified_tools?: number | null; expires_at: string;
+};
 type Group = { id: string; name: string };
-const clients = ['openclaw', 'codex', 'workbuddy', 'claude', 'generic'] as const;
-const names: Record<string, string> = { workbuddy: 'WorkBuddy', openclaw: 'OpenClaw', codex: 'Codex', claude: 'Claude Desktop', generic: 'Other MCP client' };
-export function McpQuickStart({ t, onAdvanced, onCreateApplication }: { t: Translate; onAdvanced: () => void; onCreateApplication: (groupId: string) => void }) {
-  const [method, setMethod] = useState('download');
-  const [mcpUrl, setMcpUrl] = useState('');
+type Application = { id: string; name: string; group_id: string; status: string; channels: string[] };
+type Setup =
+  | { kind: 'local'; plan: LocalPlan }
+  | { kind: 'remote'; url: string; scopes: string[]; name: string; application: Application };
+
+const clientPreference = 'voicecan.ai.client';
+const loopbackHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
+const localSetupHints: Partial<Record<AiClient, string>> = {
+  deepseek_harness: 'Save the configuration as voicecan-mcp.yml, then run dsh web --patch ./voicecan-mcp.yml on this computer.',
+  claude: 'In Claude Desktop, open Settings → Developer → Edit Config, merge the configuration, then restart Claude Desktop.',
+  workbuddy: 'In WorkBuddy, open Plugins → MCP Servers → Configure MCP. Merge the entry into the existing configuration.',
+};
+
+function localAdminAddress(mcpUrl: string | undefined): URL | undefined {
+  if (!mcpUrl) return undefined;
+  try {
+    const endpoint = new URL(mcpUrl);
+    if (loopbackHosts.has(endpoint.hostname) && ['http:', 'https:'].includes(endpoint.protocol) && !endpoint.username && !endpoint.password) {
+      return new URL('/admin' + window.location.search, endpoint.origin);
+    }
+  } catch { /* The server has no usable local address. */ }
+  return undefined;
+}
+
+function preferredClient(): AiClient {
+  try {
+    const value = sessionStorage.getItem(clientPreference);
+    if (value && Object.hasOwn(aiClientNames, value)) return value as AiClient;
+  } catch { /* Preferences are optional. */ }
+  return 'codex';
+}
+
+async function prepareRemoteApplication(groupId: string, scopes: string[], access: McpAccess): Promise<Application> {
+  const name = access === 'recordings' ? 'Voicecan AI · Recording access' : 'Voicecan AI · List access';
+  const applications = await api<Application[]>('/open-platform/applications');
+  const existing = applications.find((app) => app.group_id === groupId && app.name === name && app.status !== 'archived');
+  if (existing) {
+    const detail = await api<Application & { permissions: string[] }>('/open-platform/applications/' + encodeURIComponent(existing.id));
+    if (detail.status !== 'active' || !detail.channels.includes('mcp_remote') || detail.permissions.length !== scopes.length || !scopes.every((scope) => detail.permissions.includes(scope))) {
+      throw new Error('Review the existing application in Custom links.');
+    }
+    return detail;
+  }
+  return api<Application>('/open-platform/applications', {
+    method: 'POST',
+    body: JSON.stringify({
+      group_id: groupId, name, channels: ['mcp_remote'], permissions: scopes,
+      reason: 'Prepare a group-scoped remote AI connection',
+    }),
+  });
+}
+
+function CodexQuickstartGuide({ locale, t }: { locale: Locale; t: Translate }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [open, setOpen] = useState(false);
+  const image = `/admin/codex-quickstart/${locale}.webp`;
+  return <>
+    <Button type="button" readOnlySafe kind="secondary" aria-haspopup="dialog" onClick={() => {
+      dialog.current?.showModal();
+      setOpen(true);
+    }}>{t('User guide')}</Button>
+    <dialog ref={dialog} className="recording-dialog codex-quickstart-dialog" aria-labelledby="codex-quickstart-title" onClose={() => setOpen(false)}>
+      <header className="recording-dialog-header">
+        <h2 id="codex-quickstart-title">{t('Codex user guide')}</h2>
+        <div className="codex-quickstart-actions">
+          <a className="button button-ghost" href={image} target="_blank" rel="noreferrer">{t('View full-size image')}</a>
+          <button type="button" className="recording-icon-button" aria-label={t('Close')} onClick={() => dialog.current?.close()}>
+            <Icon name="close"/>
+          </button>
+        </div>
+      </header>
+      {open ? <img className="codex-quickstart-image" src={image} width={2160} height={2100} decoding="async"
+        alt={t('Add Voicecan to Codex, choose a synced recording, and paste its analysis task into a new Codex chat.')}/> : null}
+    </dialog>
+  </>;
+}
+
+export function McpQuickStart({ t, canConfigure, recordingId }: {
+  t: Translate; canConfigure: boolean; recordingId?: string | undefined;
+}) {
+  const locale = useContext(LocaleContext);
+  const [status, setStatus] = useState<McpConnectionStatus>();
   const [groups, setGroups] = useState<Group[]>([]);
   const [groupId, setGroupId] = useState('');
-  const [client, setClient] = useState('openclaw');
-  const [location, setLocation] = useState('local');
-  const [access, setAccess] = useState('recordings');
+  const [client, setClient] = useState<AiClient>(preferredClient);
+  const [access, setAccess] = useState<McpAccess>('recordings');
   const [consent, setConsent] = useState(false);
-  const [available, setAvailable] = useState(false);
-  const [canInstall, setCanInstall] = useState(false);
+  const [step, setStep] = useState(1);
+  const [trialVisited, setTrialVisited] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
-  const [plan, setPlan] = useState<Plan>();
+  const [copyNotice, setCopyNotice] = useState<{ step: 'address' | 'setup' | 'verify'; message: string }>();
+  const [setup, setSetup] = useState<Setup>();
+  const selectedGroup = groups.find((group) => group.id === groupId);
+  const primary = primaryAiClients.some((choice) => choice === client);
+  const address = remoteMcpAddress(status?.mcp_url ?? '');
+  const localAdmin = localAdminAddress(status?.mcp_url);
+  const isLocal = Boolean(status?.available && localAdmin?.origin === window.location.origin);
+  const serverReady = Boolean(address) || isLocal;
+  const requiresLocalConnection = Boolean(address && client === 'deepseek_harness');
+  const configuredName = status?.server_names?.[access];
+  const canPrepare = canConfigure && !busy && !loading && serverReady && !requiresLocalConnection && Boolean(groupId && consent && configuredName);
+  const serverName = (setup?.kind === 'local' ? setup.plan.server_name : setup?.name) ?? configuredName;
+
   useEffect(() => {
-    let active = true; setLoading(true); setError('');
-    void Promise.all([api('/user-groups'), api<{available:boolean;can_install:boolean;mcp_url?:string}>('/open-platform/mcp-quick-connect')]).then(([data, status]) => {
-      if (!active) return;
-      const list = collectionOf(data).map((g) => ({id:String(g.id),name:String(g.name)}));
-      setGroups(list); setGroupId((old) => list.some((g) => g.id === old) ? old : list.length === 1 ? list[0]!.id : '');
-      setMcpUrl(status.mcp_url ?? ''); setAvailable(status.available); setCanInstall(status.can_install); setLoading(false);
-    }, (cause) => { if(active) {setError(errorMessage(cause));setLoading(false);} });
-    return () => {active=false;};
-  }, [attempt]);
-  const reset = () => {setPlan(undefined);setNotice('');setError('');setConsent(false);};
-  const generate = async (install: boolean) => {
-    if (busy || !groupId || !available || location !== 'local' || !consent) return;
-    setBusy(true);setError('');setNotice('');setPlan(undefined);
-    try { setPlan(await api<Plan>('/open-platform/mcp-quick-connect',{method:'POST',body:JSON.stringify({group_id:groupId,client,access,consent,install})})); }
-    catch(cause){const code=cause instanceof ApiError?cause.code:'';const messages:Record<string,string>={MCP_CONNECTION_INACTIVE:'This authorization expired or was revoked. Review it in Connection management.',MCP_CONNECTION_CHANGED:'This authorization changed. Review it in Connection management.',MCP_CREDENTIAL_FILE_MISSING:'The local credential file is missing. Review this connection in Connection management.',CODEX_CLI_NOT_FOUND:'Install the Codex CLI, or use manual configuration.',MCP_NAME_CONFLICT:'A different connection already uses this name. Existing settings were not overwritten.',RECORDING_CONSENT_REQUIRED:'Confirm recording content access before continuing.'};setError(messages[code]?`${t(messages[code]!)} [${code}]`:errorMessage(cause));} finally{setBusy(false);}
-  };
-  const copy = async (value:string) => {try{await navigator.clipboard.writeText(value);setNotice(t('Copied. Complete the next step in your AI tool.'));}catch{setNotice(t('Copy failed. Select and copy the text below.'));}};
-  const prompt = recordingTask({mode:access==='recordings'?'recordings':'metadata',...(plan?{serverName:plan.server_name}:{})});
-  return <><RecordingUsePaths method={method} onChange={setMethod} onCreateApplication={()=>onCreateApplication(groupId)} />{method==='ai'?<div className="ai-connect-layout">
-    <section className="content-card ai-connect-main" aria-busy={loading || busy}>
-      <header className="ai-section-heading"><div><h2>{t('Bring your recordings to your AI tool')==='让你的 AI 工具用上录音'?<><span className="heading-phrase">让你的 AI 工具</span><wbr/><span className="heading-phrase">用上录音</span></>:t('Bring your recordings to your AI tool')}</h2><p>{t('The platform stores recordings. Your AI tool handles transcription, notes and other tasks.')}</p></div><span className="ai-protocol">MCP</span></header>
-      {loading ? <p role="status">{t('Loading connection options…')}</p> : <>
-        <fieldset className="ai-step" disabled={busy}><legend><span>1</span>{t('Choose your AI tool')}</legend>
-          <div className="ai-client-grid">{clients.map((id)=><label className={`ai-client ${client===id?'is-selected':''}`} key={id}><input type="radio" name="ai-client" value={id} checked={client===id} onChange={()=>{setClient(id);reset();}}/><strong>{t(names[id]!)}</strong><small>{t(id==='openclaw'?'Connect your OpenClaw agent':id==='codex'?'Use recordings in your coding workspace':id==='claude'?'Connect the desktop app':'Use a compatible MCP client')}</small></label>)}</div>
-          <Field id="ai-location" label={t('Where does your AI tool run?')}><Select id="ai-location" value={location} onChange={(v)=>{setLocation(v);reset();}} options={[{value:'local',label:t('On this server computer')},{value:'remote',label:t('On another computer or cloud server')}]}/></Field>
-        </fieldset>
-        {location==='remote' || !available ? <RemoteMcpGuide client={client} url={mcpUrl} access={access} onAccess={(value)=>{setAccess(value);reset();}} localBlocked={location==='local'} /> : <>
-        <fieldset className="ai-step" disabled={busy}><legend><span>2</span>{t('Choose what it can access')}</legend>
-          <Field id="ai-group" label={t('Device group')}><Select id="ai-group" value={groupId} onChange={(v)=>{setGroupId(v);reset();}} placeholder={t('Choose a group')} options={groups.map((g)=>({value:g.id,label:g.name}))}/></Field>
-          <p className="hint">{t('Access covers all recordings in this group, including recordings added later.')}</p><p className="hint">{access==='recordings'?'要转写或总结，请选择录音读取，并在下方确认授权。':'仅查看列表不能转写或总结；需要处理内容时请选择录音读取。'}</p>
-          <div className="ai-access-options"><label><input type="radio" name="ai-access" checked={access==='metadata'} onChange={()=>{setAccess('metadata');reset();}}/><span><strong>{t('Browse recording lists')}</strong><small>{t('See device status and recording metadata. Audio cannot be downloaded.')}</small></span></label><label><input type="radio" name="ai-access" checked={access==='recordings'} onChange={()=>{setAccess('recordings');reset();}}/><span><strong>{t('Read and process recordings')}</strong><small>{t('Also create temporary audio download links. No device control or deletion permissions.')}</small></span></label></div>
-          <label className="ai-consent"><input type="checkbox" checked={consent} onChange={(e)=>setConsent(e.target.checked)}/><span>{t(access==='recordings'?'I authorize this connection to read and download recordings in the selected group.':'I authorize this connection to query device and recording metadata in the selected group.')}</span></label>
-        </fieldset>
-        <section className="ai-step"><h3><span>3</span>{t('Add the connection')}</h3><p>{t(client==='openclaw'?'Generate the configuration, then run the command in Terminal on the computer running OpenClaw.':client==='codex'?'Add the connection to Codex on this computer, then open a new chat.':'Generate the configuration and add the server entry in your client settings.')}</p>
-          <div className="form-actions"><Button disabled={busy || !consent || !groupId} onClick={()=>void generate(client==='codex'&&canInstall)}>{t(busy?'Preparing connection…':client==='codex'&&canInstall?'Add to Codex':'Generate connection configuration')}</Button>{client==='codex'&&canInstall?<Button kind="ghost" disabled={busy||!consent||!groupId} onClick={()=>void generate(false)}>{t('Manual configuration')}</Button>:null}</div>
-          <p className="hint">{t('Credentials stay in a private file on this computer. You can revoke access in Connection management.')}</p>
-        </section>
-        </>}
-      </>}
-      {error?<div role="alert" className="inline-alert inline-alert-error"><p>{error}</p><p>{t('Setup did not complete. Existing client settings are preserved.')}</p>{!groups.length?<Button kind="secondary" onClick={()=>setAttempt((v)=>v+1)}>{t('Try again')}</Button>:null}</div>:null}
-      {plan?<section className="ai-result" aria-label={t('Connection configuration')}>
-        <h3>{t(plan.installation?'Codex configuration installed':'Configuration ready — client connection not yet verified')}</h3>
-        <p>{plan.installation?t('The local MCP responded with {count} tools. Open a new Codex chat; this does not verify audio processing.',{count:plan.verified_tools??0}):t('Run the setup and check steps below. Generating or copying configuration does not mean your AI tool has connected.')}</p>
-        {plan.install_command&&!plan.installation?<><h4>{t('Run in Terminal')}</h4><pre><code>{plan.install_command}</code></pre><Button kind="secondary" onClick={()=>void copy(plan.install_command!)}>{t('Copy setup command')}</Button></>:null}
-        {plan.verify_command?<><h4>{t('Check from OpenClaw')}</h4><pre><code>{plan.verify_command}</code></pre><Button kind="secondary" onClick={()=>void copy(plan.verify_command!)}>{t('Copy verification command')}</Button><p>{t('Stop the OpenClaw Gateway before add, login, or doctor --probe. Those commands need an exclusive config lock and fail while the Gateway is running. Start it again after the check. A successful probe lists tools; it does not transcribe audio.')}</p><a href="https://docs.openclaw.ai/tools/mcp" target="_blank" rel="noopener noreferrer">{t('OpenClaw connection guide')} ↗</a></>:null}
-        {plan.installation?<p role="status">已通过 MCP 握手和录音列表查询。下一步由 Codex 下载选中的音频并检查解码与转写，尚未验证内容处理。</p>:null}<details className="ai-config-details"><summary>{t('View configuration JSON / TOML')}</summary><p>{t('Merge this server entry into your existing configuration; do not replace unrelated settings.')}</p><pre><code>{plan.configuration}</code></pre><Button kind="secondary" onClick={()=>void copy(plan.configuration)}>{t('Copy configuration')}</Button></details>
-        {client==='workbuddy'?<p>在 WorkBuddy 打开「插件 → MCP 服务器 → 配置 MCP」，将下方 mcpServers 条目合并到现有配置，保存后检查连接状态。不同版本入口可能位于设置中。</p>:null}<h4>{t('Then try this in your AI tool')}</h4>{client==='codex'?<ol><li>新建一个 Codex 对话，打开用于保存录音和笔记的本地文件夹。</li><li>粘贴下方任务描述。已有对话可能需要重新打开，才能加载新连接。</li><li>Codex 会先查询录音，再检查解码和转写能力；未找到工具时，应显示缺少项和下一步。</li></ol>:null}<blockquote>{access==='recordings'?'列出已同步的录音，让我选一条；转写后按时间戳整理要点和明确的待办。':'列出我有权查看的设备和录音信息。'}</blockquote><details><summary>查看发送给 AI 的完整任务</summary><p>{prompt}</p></details><Button kind="ghost" onClick={()=>void copy(prompt)}>{t('Copy first task')}</Button>
-      </section>:null}
-      <RecordingProcessingHelp />{notice?<p role="status" className="ai-notice">{notice}</p>:null}
+    const controller = new AbortController();
+    setLoading(true);
+    setError('');
+    void Promise.all([
+      canConfigure ? api('/user-groups', { signal: controller.signal }) : Promise.resolve([]),
+      readMcpConnectionStatus(controller.signal),
+    ]).then(([data, availability]) => {
+      if (controller.signal.aborted) return;
+      const list = collectionOf(data).map((group) => ({ id: String(group.id), name: String(group.name) }));
+      setGroups(list);
+      setGroupId((previous) => list.some((group) => group.id === previous) ? previous : list.length === 1 ? list[0]!.id : '');
+      setStatus(availability);
+    }, (cause) => {
+      if (!controller.signal.aborted) setError(errorMessage(cause));
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoading(false);
+    });
+    return () => controller.abort();
+  }, [attempt, canConfigure]);
+
+  function reset() {
+    setSetup(undefined);
+    setCopyNotice(undefined);
+    setError('');
+    setConsent(false);
+  }
+
+  function chooseClient(value: AiClient) {
+    setClient(value);
+    try { sessionStorage.setItem(clientPreference, value); } catch { /* Preferences are optional. */ }
+    reset();
+  }
+
+  function goToStep(next: number) {
+    setStep(next);
+    if (next === 3) setTrialVisited(true);
+  }
+
+  function continueTo(next: number) {
+    goToStep(next);
+    document.getElementById(`ai-mcp-step-${next}`)?.focus();
+  }
+
+  async function prepare(install: boolean) {
+    if (!canPrepare) return;
+    setBusy(true);
+    setError('');
+    setCopyNotice(undefined);
+    try {
+      if (isLocal) {
+        const plan = await api<LocalPlan>('/open-platform/mcp-quick-connect', {
+          method: 'POST',
+          body: JSON.stringify({ group_id: groupId, client, access, consent, install }),
+        });
+        setSetup({ kind: 'local', plan });
+      } else if (address && configuredName) {
+        const scopes = access === 'recordings' ? recordingScopes : metadataScopes;
+        const application = await prepareRemoteApplication(groupId, scopes, access);
+        setSetup({ kind: 'remote', url: address, scopes, application, name: configuredName });
+      }
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copy(value: string, step: 'address' | 'setup' | 'verify' = 'setup') {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopyNotice({ step, message: step === 'address' ? 'MCP address copied.' : 'Copied. Complete the next step in your AI tool.' });
+    } catch {
+      setCopyNotice({ step, message: 'Copy failed. Select and copy the text manually.' });
+    }
+  }
+
+  const verification = access === 'metadata' && serverName ? recordingVerificationTask({ locale, serverName }) : '';
+  const setupSteps = ['MCP connection', 'Connect an AI tool', access === 'recordings' ? 'Analyze recording' : 'Verify the MCP call'] as const;
+  const trialBlocked = loading ? 'Loading connection options…' : requiresLocalConnection
+    ? 'Complete step 2 to connect your AI tool.' : !serverName
+      ? 'Could not load the MCP connection name. Refresh the page to try again.' : canConfigure && !groupId
+        ? 'Choose a device group in step 2.' : undefined;
+  const connectLabel = isLocal && client === 'codex' && status?.can_install ? 'Add to Codex' : 'Generate connection configuration';
+  return <div className="ai-mcp-guide">
+    <nav aria-label={t('MCP setup steps')}>
+      <ol className="ai-mcp-steps">
+        {setupSteps.map((label, index) => {
+          const number = index + 1;
+          return <li key={label}>
+            <button id={`ai-mcp-step-${number}`} className="ai-mcp-step-button" type="button"
+              aria-current={step === number ? 'step' : undefined} aria-controls={`ai-mcp-panel-${number}`} onClick={() => goToStep(number)}>
+              <span className="ai-mcp-step-number" aria-hidden="true">{number}</span>
+              <span>{t(label)}</span>
+            </button>
+          </li>;
+        })}
+      </ol>
+    </nav>
+    <section id="ai-mcp-panel-1" className="ai-mcp-panel" aria-labelledby="ai-mcp-step-1" hidden={step !== 1}>
+      {loading ? <p role="status">{t('Loading connection options…')}</p> : status ? <>
+        <div className="ai-status-line" role="status">
+          <Icon name="server" size={17}/>
+          <div>
+            {address ? <>
+              <strong>{t('MCP address')}</strong>
+              <div className="ai-mcp-address">
+                <code>{address}</code>
+                <Button type="button" readOnlySafe kind="secondary" icon="copy" onClick={() => void copy(address, 'address')}>{t('Copy address')}</Button>
+              </div>
+              <p>{t('Use this address in your AI tool and sign in to authorize access.')}</p>
+              {copyNotice?.step === 'address' ? <p>{t(copyNotice.message)}</p> : null}
+            </> : isLocal ? <>
+              <strong>{t('Connect on this computer')}</strong>
+              <p>{t(!canConfigure ? 'Ask an administrator to set up a connection for your device group.' : connectLabel === 'Add to Codex'
+                ? 'Grant access, then click “Add to Codex” on this computer.'
+                : 'Generate the connection configuration on this computer and follow the steps for your tool.')}</p>
+            </> : <>
+              <strong>{t('Set up an MCP address')}</strong>
+              <p>{t('Configure a reachable HTTPS address to continue.')}</p>
+              {status.available && localAdmin ? <a href={localAdmin.href}>{t('Open local AI Connections')}</a> : null}
+            </>}
+          </div>
+        </div>
+        <details className="recording-disclosure ai-server-instructions">
+          <summary>{t('Set up the HTTPS server address')}</summary>
+          <ol>
+            <li>{t('On the server, set VOICECAN_PUBLIC_BASE_URL to the HTTPS address your AI tool can reach, such as https://device.example.com.')}</li>
+            <li>{t('Forward /mcp, /oauth/, /.well-known/, /admin, /api/ and /recording-download/ through the HTTPS reverse proxy to Device Platform.')}</li>
+            <li>{t('Restart the service with your deployment settings, then refresh this page to see the MCP address.')}</li>
+          </ol>
+          {address ? <a href={new URL('/.well-known/oauth-authorization-server', address).href} target="_blank" rel="noreferrer">{t('Open OAuth discovery')}</a> : null}
+        </details>
+      </> : null}
+      {error && !status ? <div role="alert" className="inline-alert inline-alert-error">
+        <p>{t(errorCopy(error))}</p>
+        <Button type="button" readOnlySafe kind="secondary" onClick={() => setAttempt((value) => value + 1)}>{t('Try again')}</Button>
+      </div> : null}
+      {serverReady ? <div className="ai-setup-actions ai-mcp-footer">
+        <Button type="button" readOnlySafe onClick={() => continueTo(2)}>{t('Continue to connect')}</Button>
+      </div> : null}
     </section>
-    <aside className="ai-connect-aside"><section><h3>{t('Your first recording, ready to use')}</h3><ol><li>{t('Add your device with Bluetooth and Wi-Fi.')}</li><li>{t('Make a recording and wait for synchronization.')}</li><li>{t('Connect your AI tool and choose a recording.')}</li></ol><a href="/admin?view=files">{t('View recordings')} →</a></section><section><h3>{t('What happens to my audio?')}</h3><p>{t('This platform does not transcribe or summarize. Your AI tool may need an audio decoder and a transcription service. Choose where the audio is processed in that tool.')}</p></section><details><summary>{t('Develop your own application')}</summary><p>{t('Use REST and Webhooks independently of MCP. Example applications are optional.')}</p><Button kind="ghost" onClick={()=>onCreateApplication(groupId)}>{t('Create application authorization')}</Button><a href="http://127.0.0.1:18915/study" target="_blank" rel="noopener noreferrer">{t('Explore example demo')} ↗</a></details><Button readOnlySafe kind="ghost" onClick={onAdvanced}>{t('Connection management')}</Button></aside>
-  </div>:null}</>;
+    <section id="ai-mcp-panel-2" className="ai-mcp-panel" aria-labelledby="ai-mcp-step-2" hidden={step !== 2} aria-busy={loading || busy}>
+      <fieldset className="ai-setup-section" disabled={busy}>
+        <legend>{t('Choose your AI tool')}</legend>
+        <div className="ai-tool-options">
+          {primaryAiClients.map((id) => <label key={id} className="ai-tool-choice">
+            <input type="radio" name="voicecan-ai-client" checked={client === id} onChange={() => chooseClient(id)}/>
+            <span>{aiClientNames[id]}</span>
+          </label>)}
+          <label className="ai-tool-choice">
+            <input type="radio" name="voicecan-ai-client" checked={!primary} onChange={() => chooseClient(otherAiClients[0])}/>
+            <span>{t('Other tools')}</span>
+          </label>
+        </div>
+        {!primary ? <Field id="ai-other-tool" label={t('Other tools')} value={client} onChange={(value) => chooseClient(value as AiClient)}
+          options={otherAiClients.map((id) => ({ value: id, label: t(aiClientNames[id]) }))}/> : null}
+      </fieldset>
+
+      {!canConfigure ? <p className="hint">{t('Ask an administrator to set up a connection for your device group.')}</p> : loading ? <p role="status">{t('Loading connection options…')}</p> : status ? <>
+        <fieldset className="ai-setup-section ai-connection-form" disabled={busy}>
+          <legend className="sr-only">{t('Set up access')}</legend>
+          {requiresLocalConnection ? <p className="hint">{t('DeepSeek Harness currently uses the local connection. Its MCP client does not support this server’s OAuth sign-in.')}</p> : serverReady ? <>
+            {groups.length > 1 ? <Field id="ai-group" label={t('Device group')} value={groupId} onChange={(value) => { setGroupId(value); reset(); }}
+              placeholder={t('Choose a group')} options={groups.map((group) => ({ value: group.id, label: group.name }))}/> : null}
+            {!groups.length ? <p className="hint">{t('Create a device group before connecting a tool.')}</p> : null}
+            {selectedGroup ? <label className="ai-consent">
+              <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)}/>
+              <span>{t(access === 'recordings'
+                ? 'Allow this tool to read and download current and future recordings in {group}.'
+                : 'Allow this tool to view the device and recording lists in {group}.', { group: selectedGroup.name })}</span>
+            </label> : null}
+            <div className="ai-setup-actions">
+              <Button type="button" disabled={!canPrepare} onClick={() => void prepare(connectLabel === 'Add to Codex')}>{t(busy ? 'Preparing connection…' : connectLabel)}</Button>
+              {connectLabel === 'Add to Codex' ? <CodexQuickstartGuide locale={locale} t={t}/> : null}
+            </div>
+            <details className="recording-disclosure ai-mcp-advanced">
+              <summary>{t('Advanced settings')}</summary>
+              <Field id="ai-access" label={t('Recording access')} value={access}
+                onChange={(value) => { setAccess(value === 'metadata' ? 'metadata' : 'recordings'); reset(); }}
+                options={[{ value: 'recordings', label: t('Read and process recordings') }, { value: 'metadata', label: t('Browse recording lists') }]}/>
+              {connectLabel === 'Add to Codex' ? <div className="ai-setup-actions"><Button type="button" kind="secondary" disabled={!canPrepare} onClick={() => void prepare(false)}>{t('Manual configuration')}</Button></div> : null}
+            </details>
+          </> : <p className="hint">{t('Complete step 1 to generate the connection configuration.')}</p>}
+        </fieldset>
+
+        {setup ? <section className="ai-setup-section ai-setup-result" aria-label={t('Connection configuration')}>
+          <div className="ai-status-line">
+            <Icon name={setup.kind === 'local' && setup.plan.installation ? 'check' : 'code'} size={17}/>
+            <div>
+              <strong>{t(setup.kind === 'local' && setup.plan.installation ? 'Codex configuration installed' : 'Configuration ready — client connection not yet verified')}</strong>
+              {setup.kind === 'local' && setup.plan.installation ? <p>{t('Local server check passed. Open a new Codex chat to test it there.')}</p> : null}
+            </div>
+          </div>
+          {setup.kind === 'remote' ? <RemoteToolSetup t={t} client={client} url={setup.url} scopes={setup.scopes} name={setup.name}
+            applicationName={setup.application.name} copy={(value) => void copy(value)}/> : <>
+            {!setup.plan.installation ? <p>{t(localSetupHints[client] ?? (setup.plan.install_command
+              ? 'Run the setup command in the terminal on this computer.' : 'Merge the server entry into the settings for your AI tool.'))}</p> : null}
+            {client === 'openclaw' ? <p>{t('Stop the OpenClaw Gateway during setup, then start it again after signing in.')}</p> : null}
+            <div className="ai-setup-actions">
+              {!setup.plan.installation ? <Button type="button" readOnlySafe kind="secondary" icon="copy" onClick={() => void copy(setup.plan.install_command ?? setup.plan.configuration)}>
+                {t(setup.plan.install_command ? 'Copy setup command' : 'Copy configuration')}
+              </Button> : null}
+              {setup.plan.verify_command ? <Button type="button" readOnlySafe kind="ghost" onClick={() => void copy(setup.plan.verify_command!)}>{t('Copy verification command')}</Button> : null}
+            </div>
+            <details className="recording-disclosure">
+              <summary>{t('View manual configuration')}</summary>
+              {setup.plan.install_command ? <pre><code>{setup.plan.install_command}</code></pre> : null}
+              <pre><code>{setup.plan.configuration}</code></pre>
+            </details>
+          </>}
+        </section> : null}
+      </> : null}
+      {error && status ? <div role="alert" className="inline-alert inline-alert-error"><p>{t(errorCopy(error))}</p></div> : null}
+      {copyNotice?.step === 'setup' ? <p role="status" className="hint">{t(copyNotice.message)}</p> : null}
+      {setup ? <div className="ai-setup-actions ai-mcp-footer">
+        <Button type="button" readOnlySafe kind="secondary" onClick={() => continueTo(3)}>{t(access === 'recordings' ? 'Continue to recording analysis' : 'Continue to verification')}</Button>
+      </div> : null}
+    </section>
+    <section id="ai-mcp-panel-3" className="ai-mcp-panel" aria-labelledby="ai-mcp-step-3" hidden={step !== 3}>
+      {trialBlocked ? <p role="status">{t(trialBlocked)}</p> : access === 'metadata' ? <>
+        <p>{t('Paste the test into your AI tool to check the MCP connection.')}</p>
+        <p className="hint">{t('To generate meeting notes, grant recording access in Advanced settings.')}</p>
+        <details className="recording-disclosure"><summary>{t('View verification task')}</summary><p className="recording-task-text">{verification}</p></details>
+        <div className="ai-setup-actions ai-mcp-footer">
+          <Button type="button" readOnlySafe icon="copy" disabled={!verification} onClick={() => void copy(verification, 'verify')}>{t('Copy connection test')}</Button>
+          {copyNotice?.step === 'verify' ? <span role="status" className="hint">{t(copyNotice.message)}</span> : null}
+        </div>
+      </> : trialVisited && serverName ? <RecordingTrial key={`${groupId}:${serverName}:${recordingId ?? ''}`} t={t} recordingId={recordingId} serverName={serverName} groupId={groupId} client={client}/> : null}
+    </section>
+  </div>;
 }

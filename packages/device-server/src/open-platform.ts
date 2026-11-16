@@ -175,7 +175,8 @@ export class OpenPlatformService {
   async createCredential(context: AccessContext, applicationId: string, body: Row): Promise<Record<string, unknown>> {
     const { db, config } = this.dependencies;
     requiredString(body, 'reason', 256);
-    await this.requireApplicationAccess(context, applicationId, 'developer');
+    const viewer = isGroupViewer(context);
+    await this.requireApplicationAccess(context, applicationId, viewer ? 'viewer' : 'developer');
     const detail = await this.getApplication(context, applicationId);
     if (detail.status !== 'active') throw new OpenPlatformError(409, 'APPLICATION_NOT_ACTIVE', 'Activate the Application before creating a credential');
     const kind = optionalString(body, 'kind', 32) ?? 'api_token';
@@ -183,8 +184,10 @@ export class OpenPlatformService {
     const requiredChannel = kind === 'mcp_stdio_token' ? 'mcp_stdio' : 'rest';
     if (!(detail.channels as string[]).includes(requiredChannel)) throw new OpenPlatformError(409, 'APPLICATION_CHANNEL_DISABLED', `Enable the ${requiredChannel} channel before creating this credential`);
     const granted = new Set(detail.permissions as string[]);
-    const scopes = validPermissions(body.scopes === undefined ? [...granted] : stringArray(body, 'scopes'));
-    if (scopes.some((scope) => !granted.has(scope))) throw new OpenPlatformError(400, 'SCOPE_EXCEEDS_APPLICATION', 'Credential scope exceeds Application permissions');
+    const allowed = viewer ? new Set([...granted].filter((scope) => GROUP_VIEWER_SCOPES.has(scope))) : granted;
+    const scopes = validPermissions(body.scopes === undefined ? [...allowed] : stringArray(body, 'scopes'));
+    if (scopes.some((scope) => !allowed.has(scope))) throw new OpenPlatformError(403, 'SCOPE_EXCEEDS_ACCOUNT', viewer ? 'Read-only accounts may create only read-only credentials' : 'Credential scope exceeds Application permissions');
+    if (scopes.length === 0) throw new OpenPlatformError(409, 'NO_READ_SCOPES', 'The Application has no permissions available for this account');
     const expiration = optionalString(body, 'expires_at', 64);
     if (detail.environment === 'production' && !expiration) throw new OpenPlatformError(400, 'EXPIRATION_REQUIRED', 'Production credentials require expires_at');
     const expiresAt = expiration ?? plus(90 * 24 * 60 * 60_000);
@@ -300,13 +303,27 @@ export class OpenPlatformService {
     const guard = sqlGroupGuard(context);
     const device = await this.dependencies.db.get<Row>(`SELECT d.id FROM devices d WHERE d.id=? AND d.deleted_at IS NULL AND d.claim_status='active' AND ${guard.clause}`, [deviceId, ...guard.params]);
     if (!device) throw new AccessDeniedError();
-    const rows = await this.dependencies.db.all<Row>(`SELECT c.*,
-      (SELECT e.id FROM events e WHERE e.device_id=c.device_id AND e.type IN ('command.succeeded','command.failed','command.expired') AND e.payload_json LIKE '%' || c.id || '%' ORDER BY e.created_at DESC,e.id DESC LIMIT 1) AS terminal_event_id
-      FROM commands c WHERE c.device_id=? ORDER BY c.created_at DESC,c.id DESC LIMIT 50`, [deviceId]);
+    const rows = await this.dependencies.db.all<Row>('SELECT c.* FROM commands c WHERE c.device_id=? ORDER BY c.created_at DESC,c.id DESC LIMIT 50', [deviceId]);
+    // One read for the whole page instead of a correlated payload scan per row:
+    // the subquery version needs seconds once a device has a few thousand events,
+    // and it blocks every other request behind it.
+    const terminalEvents = new Map<string, string>();
+    const oldestCommand = rows.at(-1);
+    if (oldestCommand) {
+      const placeholders = rows.map(() => '?').join(',');
+      const events = await this.dependencies.db.all<Row>(`SELECT json_extract(payload_json,'$.command.id') AS command_id, id FROM events
+        WHERE device_id=? AND type IN ('command.succeeded','command.failed','command.expired') AND created_at>=?
+          AND json_extract(payload_json,'$.command.id') IN (${placeholders})
+        ORDER BY created_at DESC,id DESC`, [deviceId, String(oldestCommand.created_at), ...rows.map((row) => String(row.id))]);
+      for (const event of events) {
+        const commandId = event.command_id === null || event.command_id === undefined ? null : String(event.command_id);
+        if (commandId !== null && !terminalEvents.has(commandId)) terminalEvents.set(commandId, String(event.id));
+      }
+    }
     return { items: rows.map((row) => {
       const command = mapPublicCommand(row);
       const durationMs = command.completed_at ? Math.max(0, Date.parse(command.completed_at) - Date.parse(command.requested_at)) : null;
-      return { ...command, duration_ms: Number.isFinite(durationMs) ? durationMs : null, terminal_event_id: row.terminal_event_id ?? null };
+      return { ...command, duration_ms: Number.isFinite(durationMs) ? durationMs : null, terminal_event_id: terminalEvents.get(String(row.id)) ?? null };
     }) };
   }
 

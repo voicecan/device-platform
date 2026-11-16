@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deviceHttpBaseUrl, publicRequestDeviceWsUrl, resolveDeviceWsUrl, validateDeviceWsUrl } from '../src/device-url.js';
+import { deviceBindingAddressIssue, deviceHttpBaseUrl, publicRequestDeviceWsUrl, resolveDeviceWsUrl, validateDeviceWsUrl } from '../src/device-url.js';
 
 test('device WebSocket URL resolution honors override and configured precedence', () => {
   assert.equal(resolveDeviceWsUrl({ requested: 'ws://192.168.1.25:9000/custom', configured: 'wss://device.example.test/device/v1/ws', requestHost: 'nas.local:8787', advertiseHost: '192.168.1.10', port: 8787 }), 'ws://192.168.1.25:9000/custom');
@@ -29,6 +29,20 @@ test('private, shared, loopback, documentation, and hostname request addresses a
 test('device WebSocket URL rejects non-WebSocket and credential-bearing values', () => {
   assert.throws(() => validateDeviceWsUrl('http://192.168.1.10/device/v1/ws'), /ws:\/\/ or wss:\/\//);
   assert.throws(() => validateDeviceWsUrl('ws://user:secret@192.168.1.10/device/v1/ws'), /must not contain credentials/);
+});
+
+test('binding rejects unusable device destinations while allowing a separate gateway', () => {
+  const localHosts = ['192.168.1.10', '192.168.1.11'];
+  const loopback = { host: '127.0.0.1', port: 8790 };
+  for (const host of ['127.0.0.2', 'localhost.', '0.0.0.0', '[::1]', '[::ffff:127.0.0.1]', '[::]']) {
+    assert.equal(deviceBindingAddressIssue(`ws://${host}:8790/device/v1/ws`, loopback, localHosts), 'DEVICE_WS_LOOPBACK', host);
+  }
+  const direct = 'ws://192.168.1.10:8790/device/v1/ws';
+  assert.equal(deviceBindingAddressIssue(direct, loopback, localHosts), 'DEVICE_WS_LISTENER_UNREACHABLE');
+  assert.equal(deviceBindingAddressIssue(direct, { ...loopback, host: '192.168.1.11' }, localHosts), 'DEVICE_WS_LISTENER_UNREACHABLE');
+  assert.equal(deviceBindingAddressIssue(direct, { ...loopback, host: '0.0.0.0' }, localHosts), null);
+  assert.equal(deviceBindingAddressIssue('wss://192.168.1.10/device/v1/ws', loopback, localHosts), null);
+  assert.equal(deviceBindingAddressIssue('wss://gateway.example.test/device/v1/ws', loopback, localHosts), null);
 });
 
 test('device upload base follows the device-reachable WebSocket origin', () => {

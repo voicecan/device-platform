@@ -50,11 +50,9 @@ On `SIGTERM`/`SIGINT`, the Server marks readiness as `draining`, waits `VOICECAN
 
 ## Local rolling logs
 
-The Server writes the configured redacted log stream to `VOICECAN_DATA_DIR/logs/device-server.log` by default, while stdout emits only `warn` and higher operational logs plus the human-readable startup/shutdown summary. Size-based rotation retains 10 files including the active file, with a 10 MiB limit per file. Configure `VOICECAN_LOG_DIR`, `VOICECAN_LOG_MAX_BYTES`, and `VOICECAN_LOG_MAX_FILES`; set `VOICECAN_LOG_FILE=false` only when the deployment runtime already provides durable log collection. Credentials, cookies, device tokens, and secrets remain redacted in structured logs. While first-time setup is pending, the startup summary prints only the owner-readable token file path (or external-secret source) and this explicit reveal command:
+The Server writes the configured redacted log stream to `VOICECAN_DATA_DIR/logs/device-server.log` by default, while stdout emits only `warn` and higher operational logs plus the human-readable startup/shutdown summary. Size-based rotation retains 10 files including the active file, with a 10 MiB limit per file. Configure `VOICECAN_LOG_DIR`, `VOICECAN_LOG_MAX_BYTES`, and `VOICECAN_LOG_MAX_FILES`; set `VOICECAN_LOG_FILE=false` only when the deployment runtime already provides durable log collection. Credentials, cookies, device tokens, and secrets remain redacted in structured logs.
 
-```sh
-node packages/device-server/dist/cli.js show-setup-token
-```
+While first-time setup is pending, keep Admin accessible only to the installer. Use a loopback listener, SSH tunnel, or private port forward to create the first administrator before exposing the server or enabling public ingress.
 
 ## Credential and incident operations
 
@@ -62,7 +60,7 @@ node packages/device-server/dist/cli.js show-setup-token
 - Reset a local password through stdin while stopped; all sessions for the user are revoked.
 - Revoke Group API Tokens and disable/remove users through the API/Admin Console; access is fail-closed immediately.
 - Cross-deployment device release requires a five-minute transfer-out grant, exact Origin, nearby BLE old-token proof, and a successful non-erasing ACK. Timeout or disconnect does not release the source claim.
-- Do not place setup, provisioning, transfer, Group API, device, or Webhook secrets in command arguments, URLs, tickets, logs, traces, or backups without encryption.
+- Do not place provisioning, transfer, Group API, device, or Webhook secrets in command arguments, URLs, tickets, logs, traces, or backups without encryption.
 
 ## Release checklist
 
