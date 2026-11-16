@@ -209,12 +209,8 @@ export function registerOAuthMcpRoutes(dependencies: Dependencies): void {
       const scopes = validScopeSubset(registeredScopes, [...principal.scopes]);
       return { client: bound, clientId, redirectUri, challenge, scopes, dynamic: false, applications: [{ id: String(bound.application_id), name: String(bound.application_name), group_id: String(bound.group_id) }], state: typeof input.state === 'string' ? input.state : '' };
     }
-    const applications = [] as Array<{ id: string; name: string; group_id: string }>;
-    for (const application of await service.listApplications(context)) {
-      if (application.status !== 'active' || !application.channels.includes('mcp_remote')) continue;
-      const principal = await resolveOAuthPrincipalPermissions(db, context.actorId, application.id);
-      if (principal && registeredScopes.every((scope) => principal.scopes.has(scope))) applications.push({ id: application.id, name: application.name, group_id: application.group_id });
-    }
+    const applications = (await service.listRemoteMcpApplications(context))
+      .filter(({ scopes }) => registeredScopes.every((scope) => scopes.includes(scope)));
     if (applications.length === 0) throw new OpenPlatformError(400, 'INVALID_SCOPE', 'No accessible MCP-enabled Application allows all requested scopes');
     return { client: dynamic!, clientId, redirectUri, challenge, scopes: registeredScopes, dynamic: true, applications, state: typeof input.state === 'string' ? input.state : '' };
   }

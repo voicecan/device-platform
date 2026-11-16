@@ -237,6 +237,18 @@ export class OpenPlatformService {
     return rows.map(mapApplication);
   }
 
+  async listRemoteMcpApplications(context: AccessContext) {
+    const applications: Array<{ id: string; name: string; group_id: string; scopes: string[] }> = [];
+    for (const application of await this.listApplications(context)) {
+      if (application.status !== 'active' || !application.channels.includes('mcp_remote')) continue;
+      const principal = await resolveOAuthPrincipalPermissions(this.dependencies.db, context.actorId, application.id);
+      if (principal) {
+        applications.push({ id: application.id, name: application.name, group_id: application.group_id, scopes: [...principal.scopes].sort() });
+      }
+    }
+    return applications;
+  }
+
   async getApplication(context: AccessContext, applicationId: string): Promise<Record<string, unknown>> {
     const access = await this.applicationAccess(context, applicationId);
     const [permissions, policies, collaborators, credentials, webhooks] = await Promise.all([

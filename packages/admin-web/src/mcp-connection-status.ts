@@ -7,6 +7,7 @@ export type McpConnectionStatus = {
   can_install: boolean;
   mcp_url: string;
   server_names: Record<McpAccess, string>;
+  remote_applications?: { id: string; name: string; group_id: string; scopes: string[] }[];
 };
 
 export function readMcpConnectionStatus(signal: AbortSignal): Promise<McpConnectionStatus> {

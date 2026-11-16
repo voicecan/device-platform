@@ -133,7 +133,7 @@ export function RemoteToolSetup({ t, client, url, name, scopes, applicationName,
     login = shell('codex', 'mcp', 'login', name, '--scopes', scopes.join(','));
   } else if (client === 'claude_code') {
     configuration = JSON.stringify({ mcpServers: { [name]: claude } }, null, 2);
-    command = shell('claude', 'mcp', 'add-json', '--scope', 'user', name, JSON.stringify(claude));
+    command = 'claude ' + shell('mcp', 'add-json', '--scope', 'user', name, JSON.stringify(claude));
   } else if (client === 'openclaw') {
     command = shell('openclaw', 'mcp', 'add', name, '--url', url, '--transport', 'streamable-http', '--auth', 'oauth', '--oauth-scope', scopes.join(' '));
     login = shell('openclaw', 'mcp', 'login', name);
