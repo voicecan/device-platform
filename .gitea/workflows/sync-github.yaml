@@ -1,0 +1,44 @@
+name: Sync to GitHub
+
+on:
+  push:
+    branches:
+      - github
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/github'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: https://git.voice-can.com/actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: https://git.voice-can.com/actions/setup-node@v7
+        with:
+          node-version: 24.19.0
+          mirror: ${{ vars.NODE_DIST_MIRROR || 'https://npmmirror.com/mirrors/node' }}
+      - run: npm ci --ignore-scripts
+      - run: npm run check:public
+      - run: npm run verify:core
+
+      - name: Push to GitHub main
+        shell: bash
+        env:
+          GITHUB_PUSH_TOKEN: ${{ secrets.MY_GITHUB_PUSH_TOKEN }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          if [[ -z "$GITHUB_PUSH_TOKEN" ]]; then
+            echo "::error::Set MY_GITHUB_PUSH_TOKEN in the Gitea repository Actions secrets."
+            exit 1
+          fi
+
+          git -c credential.helper= \
+            -c 'credential.https://github.com.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$GITHUB_PUSH_TOKEN"; fi; }; f' \
+            push https://github.com/voicecan/device-platform.git HEAD:refs/heads/main
