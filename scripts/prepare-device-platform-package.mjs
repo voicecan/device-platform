@@ -39,7 +39,8 @@ for (const name of ['access-control', 'contracts', 'server-client']) {
 
 const installedCore = resolve(root, 'node_modules/@voicecan/device-core');
 const coreManifest = JSON.parse(await readFile(resolve(installedCore, 'package.json'), 'utf8'));
-if (coreManifest.name !== '@voicecan/device-core' || coreManifest.version !== '0.1.0-preview.22') {
+const coreLock = JSON.parse(await readFile(resolve(root, 'core-artifacts.lock.json'), 'utf8'));
+if (coreManifest.name !== coreLock.package || coreManifest.version !== coreLock.version) {
   throw new Error('The installed reviewed protocol-runtime artifact does not match the pinned release');
 }
 await mkdir(resolve(bundledRoot, 'device-core'), { recursive: true });

@@ -31,7 +31,7 @@ test('Wi-Fi errors remain on step two with fields intact; Bluetooth loss offers 
   assert.match(html, /aria-current="step"><span>2/);
   assert.match(html, /value="Fixture network"/);
   assert.match(html, /type="password"/);
-  assert.match(html, /重新连接蓝牙/);
+  assert.match(html, /重试/);
   assert.match(html, /蓝牙连接已断开/);
   assert.match(html, /<details class="device-setup-advanced">/);
 });
@@ -66,7 +66,6 @@ test('server timeout identifies Wi-Fi success separately and explains reachabili
   assert.match(html, /data-state="connected"><dt>设备连上 Wi-Fi<\/dt><dd>已确认连接/);
   assert.match(html, /data-state="failed"><dt>设备连上服务<\/dt><dd>未确认连接/);
   assert.match(html, /访客网络隔离/);
-  assert.match(html, /未检测互联网访问/);
 });
 
 test('an observed existing network offers completion without requiring Wi-Fi credentials again', () => {

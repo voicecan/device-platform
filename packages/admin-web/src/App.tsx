@@ -417,7 +417,9 @@ export function App() {
     {view === 'provision' ? <AddDeviceDialog t={t} busy={loading} onClose={() => selectView('devices')} headerRef={setBindingHeaderActions}>
       <AdminWorkspace headerActions={bindingHeaderActions} view="provision" t={t} run={run} locale={locale} onNavigateDevice={selectDevice} canExportBackup={user?.role === 'system_admin'} isSystemAdmin={isSystemAdmin} isGroupAdmin={isGroupAdmin} readOnly={isViewer}/>
       {view === 'provision' && connectReturn && connectReturn.phase !== 'completed' ? <section className={`connect-return connect-return-${connectReturn.phase}`} role="status"><span>{connectReturn.phase === 'checking' ? <span className="spinner"/> : '!'}</span><div><strong>{t(connectReturn.phase === 'checking' ? 'Checking connection result' : 'Connection needs attention')}</strong><p>{t(connectReturn.message, { status: t(connectReturn.status ?? 'unknown') })}</p></div></section> : null}
-      {loading || error ? <BindingResult error={error} loading={loading} t={t}/> : null}
+      {/* The connector shows its own progress inside the dialog; a second loading row
+          here only duplicated the spinner at the bottom. */}
+      {error ? <BindingResult error={error} loading={false} t={t}/> : null}
     </AddDeviceDialog> : null}
     {releaseTarget && isSystemAdmin && (releaseTarget.id === '' || (releaseTarget.id === deviceId && inDeviceDetails)) ? <DeviceReleaseFlow key={releaseTarget.id || 'any'} t={t} {...(releaseTarget.id ? { target: releaseTarget } : {})} onReleased={() => setDevicesRefreshToken((value) => value + 1)} onClose={() => setReleaseTarget(undefined)}/> : null}
     {changingPassword && user?.can_change_password ? <ChangePasswordDialog t={t} onClose={() => setChangingPassword(false)} onChanged={() => { setChangingPassword(false); void refreshSession(); }}/> : null}

@@ -51,13 +51,13 @@ export function DeviceConnectionWizard(p: Props) {
       {p.networkStep ? <form onSubmit={(event) => { event.preventDefault(); if (keepNetwork) p.onUseCurrentNetwork?.(); else p.onConnect(); }}>
         {!keepNetwork ? <><Field id="setup-wifi-ssid" label={t('Wi-Fi name')} value={p.ssid} onChange={p.onSsid} disabled={p.busy} required/>
         <Field id="setup-wifi-password" label={t('Wi-Fi password')} value={p.password} onChange={p.onPassword} type="password" disabled={p.busy}/></> : null}
-        <div className="device-setup-action"><Button type={p.bluetooth ? 'submit' : 'button'} disabled={p.busy || (p.bluetooth && !keepNetwork && !p.ssid.trim())} onClick={p.bluetooth ? undefined : p.onBluetooth}>{t(p.busy ? 'Connecting…' : p.bluetooth ? keepNetwork ? 'Use current Wi-Fi and finish' : 'Connect and finish' : 'Reconnect Bluetooth')}</Button></div>
+        <div className="device-setup-action"><Button type={p.bluetooth ? 'submit' : 'button'} disabled={p.busy || (p.bluetooth && !keepNetwork && !p.ssid.trim())} onClick={p.bluetooth ? undefined : p.onBluetooth}>{t(p.busy ? 'Connecting…' : p.bluetooth ? keepNetwork ? 'Use current Wi-Fi and finish' : 'Connect and finish' : 'Retry')}</Button></div>
       </form> : <div className="device-setup-action"><Button disabled={p.busy} onClick={p.onBluetooth}>{t(p.busy ? 'Connecting…' : 'Connect Bluetooth')}</Button></div>}
       {p.busy && progress ? <p className="device-setup-progress" role="status">{t(stageLabels[progress.stage])}{progress.stage === 'select_device' ? ` · ${t('Select your device in the browser Bluetooth chooser.')}` : '…'}</p> : null}
       {p.networkStep ? <><dl className="device-setup-checks" aria-label={t('Automatic connection checks')} aria-live="polite">
         <div data-state={wifiCheck}><dt>{t('Device Wi-Fi connection')}</dt><dd>{t(checkLabels[wifiCheck])}</dd></div>
         <div data-state={checks.server}><dt>{t('Device connection to server')}</dt><dd>{t(checkLabels[checks.server])}</dd></div>
-      </dl><p className="device-setup-footnote">{t('These checks confirm Wi-Fi and this service, not general Internet access.')}</p></> : null}
+      </dl></> : null}
       <p className="device-setup-footnote">{t('Backup and server setup run automatically. Keep this page open until connected.')}</p>
     </div>
     <details className="device-setup-advanced"><summary>{t('Advanced options and diagnostics')}</summary>

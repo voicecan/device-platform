@@ -100,7 +100,13 @@ type GattInitializationPhase = 'connecting' | 'stabilizing_connection' | 'discov
 const browserBluetoothRetry = 'On some computers, such as Macs, you may need to disconnect a previously paired device and forget it in system Bluetooth settings. Then return to this page and use the connect button to try again in the browser.';
 const gattConnectionFailedMessage = `Bluetooth connection could not be established. Keep the device awake and nearby, check that Bluetooth is on, and retry. If another app is connected to it, disconnect that app first. ${browserBluetoothRetry}`;
 const stalePairingMessage = `Bluetooth pairing or access was rejected. ${browserBluetoothRetry} This does not change its server binding.`;
-const serviceDiscoveryDisconnectedMessage = 'The Bluetooth connection ended while discovering the Voicecan service. Keep the device awake and nearby, close other apps connected to it, then retry.';
+const serviceDiscoveryDisconnectedMessage = [
+  'The Bluetooth connection ended while discovering the Voicecan service. Try the following steps:',
+  "1. Pair the device in this computer's Bluetooth settings first.",
+  '2. Keep the device awake and nearby.',
+  '3. Close other apps that are connected to it.',
+  '4. If it still fails after re-pairing, long-press the device button for 8 seconds to restart it, then try again.',
+].join('\n');
 
 function bluetoothErrorMessage(message: string, cause: unknown): string {
   let detail: string;
@@ -111,6 +117,15 @@ function bluetoothErrorMessage(message: string, cause: unknown): string {
     detail = String(cause);
   }
   return detail && detail !== message ? `${message}\n${detail}` : message;
+}
+
+/** Failures that leave the near-field link usable for another attempt. */
+const retryableProvisioningFailures = new Set([
+  'WIFI_CONFIGURATION_REJECTED', 'WIFI_SETTINGS_REJECTED_NETWORK_CONNECTED', 'DEVICE_WIFI_NOT_CONNECTED',
+  'NETWORK_AVAILABLE_TIMEOUT', 'SERVER_ONLINE_TIMEOUT', 'INVALID_DEVICE_SERVER_URL',
+]);
+function retryableProvisioningFailure(code: string): boolean {
+  return retryableProvisioningFailures.has(code);
 }
 
 function sdkFailureCode(cause: unknown, fallback: string): string {
@@ -554,7 +569,7 @@ class SelectedDevice {
     }
   }
 
-  async completeProvisioning(input: { wifi?: WifiConfiguration; signal?: AbortSignal; networkTimeoutMs?: number; ambiguousNetworkGraceMs?: number } = {}): Promise<ProvisioningResult> {
+  async completeProvisioning(input: { wifi?: WifiConfiguration; signal?: AbortSignal; networkTimeoutMs?: number; ambiguousNetworkGraceMs?: number; onlineTimeoutMs?: number } = {}): Promise<ProvisioningResult> {
     try {
       if (!this.#session || !this.#info || !this.#compatibility || !this.#claim) throw new DeviceSdkError('PROVISIONING_CONNECTION_REQUIRED', 'Connect to the nearby device before configuring its network');
       const wifi = input.wifi;
@@ -608,8 +623,9 @@ class SelectedDevice {
       }
       await this.owner.broker.reportProgress({ provisioningSessionId: this.#claim.provisioningSessionId, continuationToken: this.#claim.continuationToken, stage: 'configured' });
       this.owner.setState('waiting_server');
-      deviceDebug('Waiting for server online confirmation', { device_id: this.#claim.deviceId, timeout_ms: provisioningOnlineTimeoutMs });
-      const online = await this.owner.broker.waitForOnline(this.#claim.deviceId, provisioningOnlineTimeoutMs, input.signal);
+      const onlineTimeoutMs = input.onlineTimeoutMs ?? provisioningOnlineTimeoutMs;
+      deviceDebug('Waiting for server online confirmation', { device_id: this.#claim.deviceId, timeout_ms: onlineTimeoutMs });
+      const online = await this.owner.broker.waitForOnline(this.#claim.deviceId, onlineTimeoutMs, input.signal);
       if (!online) throw new DeviceSdkError('SERVER_ONLINE_TIMEOUT', 'The device did not confirm its server connection before the timeout');
       this.owner.setState('ready');
       deviceDebug('Server confirmed device online', { device_id: this.#claim.deviceId });
@@ -643,8 +659,13 @@ class SelectedDevice {
     deviceDebug('Device binding failed', { stage: failedAt, code: failureCode, error: cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause) });
     this.owner.setState('failed');
     if (this.#claim) await this.owner.broker.reportProgress({ provisioningSessionId: this.#claim.provisioningSessionId, continuationToken: this.#claim.continuationToken, stage: 'failed', failureCode }).catch(() => undefined);
-    await this.#session?.close().catch(() => undefined);
-    await this.transport.close().catch(() => undefined);
+    /* A wrong Wi-Fi password or an unreachable network says nothing about the BLE
+     * link: keep the session so the operator can retry with corrected credentials
+     * without picking the device again. */
+    if (!retryableProvisioningFailure(failureCode)) {
+      await this.#session?.close().catch(() => undefined);
+      await this.transport.close().catch(() => undefined);
+    }
     if (cause instanceof DeviceSdkError) throw cause;
     throw new DeviceSdkError(failureCode, provisioningFailureMessage(failedAt, cause), { cause });
   }

@@ -525,6 +525,8 @@ code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospac
 .loading-panel { border-color: var(--vc-border); background: #fff; color: var(--vc-muted); }
 /* Binding finished: keep the status card, drop the action lower for breathing room. */
 .binding-complete-action { margin-top: 28px; }
+/* Same box and font metrics as the Wi-Fi step's secondary button in device-ui. */
+.binding-complete-action .button { min-height: 42px; border-radius: 12px; font-size: 14px; line-height: 1.55; font-weight: 650; }
 .spinner { display: inline-block; width: 19px; height: 19px; border: 2px solid #d5dddc; border-top-color: var(--vc-primary); border-radius: 50%; animation: spin .75s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .resource-skeleton { display: grid; gap: 1px; }
@@ -935,6 +937,44 @@ code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospac
 .device-network-card{display:grid;gap:18px;padding:22px;border:1px solid var(--vc-border);border-radius:20px;background:var(--vc-surface)}.device-network-card>header{display:flex;align-items:flex-start;justify-content:space-between;gap:20px}.device-network-card h3,.device-network-card h4{margin:3px 0 6px}.device-network-card header p{max-width:760px;margin:0;color:var(--vc-muted)}.network-live-state{display:flex;align-items:center;gap:12px;padding:13px 15px;border:1px solid var(--vc-border);border-radius:15px;background:var(--vc-surface-subtle)}.network-state-icon{display:grid;place-items:center;width:40px;height:40px;border-radius:13px;color:var(--vc-muted);background:var(--vc-surface)}.network-state-icon.is-online{color:#168052;background:color-mix(in srgb,#36a875 13%,var(--vc-surface))}.network-live-state>div{display:grid;gap:2px}.network-live-state small{color:var(--vc-muted)}.network-live-state>span:last-child:not(.network-state-icon){margin-left:auto;max-width:430px;color:var(--vc-warning);font-size:.82rem}.device-network-grid{display:grid;grid-template-columns:minmax(0,.88fr) minmax(0,1.12fr);gap:18px}.device-network-grid form{display:grid;align-content:start;gap:12px;padding:18px;border-radius:16px;background:var(--vc-surface-subtle)}.device-network-grid .field{margin:0}.device-network-grid .select{width:100%}.form-title{display:flex;align-items:flex-start;gap:10px}.form-title>.icon{margin-top:4px;color:var(--vc-primary)}.form-title h4{margin:0}.form-title small{color:var(--vc-muted)}.server-candidate-list{display:grid;gap:7px}.server-candidate-list>span{color:var(--vc-muted);font-size:.76rem;font-weight:700}.server-candidate-list button{display:flex;align-items:center;gap:10px;width:100%;padding:10px 11px;border:1px solid var(--vc-border);border-radius:12px;color:var(--vc-text);background:var(--vc-surface);text-align:left;cursor:pointer;transition:border-color .16s ease,background .16s ease}.server-candidate-list button:hover,.server-candidate-list button.is-selected{border-color:var(--vc-primary);background:color-mix(in srgb,var(--vc-primary) 6%,var(--vc-surface))}.server-candidate-list button>span{display:grid;gap:2px;min-width:0;flex:1}.server-candidate-list strong{display:flex;align-items:center;gap:7px}.server-candidate-list em{padding:2px 6px;border-radius:999px;color:var(--vc-primary);background:color-mix(in srgb,var(--vc-primary) 10%,transparent);font-size:.68rem;font-style:normal}.server-candidate-list small{overflow:hidden;color:var(--vc-muted);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;text-overflow:ellipsis;white-space:nowrap}.server-candidate-list button>.icon:last-child{width:15px;color:var(--vc-muted)}
 .ota-progress{position:relative;overflow:hidden;height:24px;max-width:520px;margin-top:12px;border-radius:999px;background:var(--vc-surface-subtle)}.ota-progress>span{position:absolute;inset:0 auto 0 0;background:linear-gradient(90deg,var(--vc-primary),var(--vc-primary-hover));transition:width .2s ease}.ota-progress>small{position:relative;z-index:1;margin:0;padding:3px 10px;color:var(--vc-text);text-align:center}
 .firmware-repository-card{padding:16px 20px;border:1px solid var(--vc-border);border-radius:18px;background:var(--vc-surface)}.firmware-repository-card>summary{cursor:pointer;font-weight:700}.firmware-upload-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:16px}.file-input-field{grid-column:1/-1}.file-input-field label,.file-input-field small{display:block}.file-input-field input{width:100%;margin-top:7px;padding:10px;border:1px dashed var(--vc-border-strong);border-radius:12px;background:var(--vc-surface-subtle)}.file-input-field small,.firmware-upload-action small{margin-top:6px;color:var(--vc-muted)}.firmware-upload-action{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;grid-column:1/-1}.firmware-upload-action small{max-width:60%}
+.firmware-image-preview{display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:8px;padding:9px 12px;border:1px solid var(--vc-border);border-radius:12px;background:var(--vc-surface-subtle);color:var(--vc-text);font-size:12px}
+.firmware-image-preview strong{font-weight:700}
+.firmware-image-problem{margin-top:6px;color:var(--vc-danger)}
+/* Firmware page: two equally wide, centred cards; the update card keeps its
+   buttons and ring in the same place while a transfer runs. */
+/* Fixed height: the ring, the package line and the notes all live in reserved
+   slots so a state change never makes the card jump. */
+.firmware-panel{display:grid;align-content:start;justify-items:center;gap:12px;width:min(560px,100%);max-width:560px;min-height:560px;margin:0 auto 18px;padding:22px 28px;border:1px solid var(--vc-border);border-radius:18px;background:var(--vc-surface);box-shadow:var(--vc-shadow-soft)}
+.firmware-panel h3{margin:0;font-size:14px;font-weight:650;text-align:center}
+.firmware-current{margin:0;color:var(--vc-text);font-size:14px;text-align:center}
+.firmware-panel-actions{display:flex;justify-content:center}
+.firmware-panel-actions .button{min-width:168px}
+/* One line, one type scale: version, size and hash all share size, family and height. */
+.firmware-package-line{display:flex;flex-wrap:wrap;justify-content:center;align-items:baseline;gap:6px 12px;margin:0;color:var(--vc-muted);font-family:inherit;font-size:13px;font-weight:600;line-height:1.5;text-align:center}
+.firmware-package-line strong{color:var(--vc-text);font:inherit;font-weight:650}
+.firmware-hash{font:inherit;font-weight:inherit}
+.firmware-package-note{color:var(--vc-success,#386651)}
+.firmware-panel-note{margin:0;color:var(--vc-muted);font-size:12px;text-align:center;overflow-wrap:anywhere}
+/* Reserved height keeps the card still while notes appear and disappear. */
+.firmware-notes-slot{display:grid;justify-items:center;align-content:start;gap:4px;width:100%;min-height:84px;max-height:110px;margin-top:auto;overflow:auto}
+.firmware-notes-title{margin:0;color:var(--vc-muted);font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}
+/* Notes carry their own numbering: no list markers. */
+.firmware-notes{display:grid;gap:4px;margin:0;padding:0;color:var(--vc-muted);font-size:12px;line-height:1.5;text-align:left;list-style:none}
+.firmware-notes li{overflow-wrap:anywhere}
+.firmware-panel-note.is-error{color:var(--vc-danger);font-weight:600}
+.firmware-ring-slot{display:grid;justify-items:center;gap:10px}
+.transfer-ring{position:relative;display:grid;width:236px;height:236px;place-items:center}
+.transfer-ring svg{width:236px;height:236px;transform:rotate(-90deg)}
+.transfer-ring circle{fill:none;stroke-width:7;stroke-linecap:round}
+.transfer-ring-track{stroke:var(--vc-surface-subtle,#f4f2ee)}
+.transfer-ring-fill{stroke:var(--vc-primary);transition:stroke-dashoffset .3s ease}
+.transfer-ring.is-done .transfer-ring-fill{stroke:var(--vc-success,#3f7a5f)}
+.transfer-ring.is-failed .transfer-ring-fill{stroke:var(--vc-danger)}
+.transfer-ring-center{position:absolute;inset:0;display:grid;align-content:center;justify-items:center;gap:2px;padding:0 18px;text-align:center}
+.transfer-ring-center strong{color:var(--vc-text);font-size:16px;font-weight:650;line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.transfer-ring.is-failed .transfer-ring-center strong{color:var(--vc-danger);font-size:12px;font-weight:600;line-height:1.35}
+.transfer-ring-center small{color:var(--vc-muted);font-size:11px}
+@media(max-width:760px){.firmware-panel{width:100%;min-height:500px;padding:20px}.firmware-notes-slot{min-height:76px;max-height:100px}.transfer-ring,.transfer-ring svg{width:196px;height:196px}}
 @media(max-width:980px){.device-status-grid,.device-network-grid{grid-template-columns:1fr}.device-status-card>header,.device-network-card>header{align-items:flex-start;flex-direction:column}}
 @media(max-width:760px){.firmware-card{align-items:stretch;flex-direction:column}.firmware-actions{min-width:0}.firmware-actions>*{flex:1 1 100%}.firmware-upload-grid{grid-template-columns:1fr}.firmware-upload-action{align-items:stretch;flex-direction:column}.firmware-upload-action small{max-width:none}.network-live-state{align-items:flex-start;flex-wrap:wrap}.network-live-state>span:last-child:not(.network-state-icon){width:100%;margin-left:52px}}
 @media(max-width:760px){.app-download-options{grid-template-columns:1fr}}

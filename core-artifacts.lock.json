@@ -1,11 +1,11 @@
 {
   "package": "@voicecan/device-core",
-  "version": "0.1.0-preview.22",
-  "file": "vendor/voicecan-device-core-0.1.0-preview.22.tgz",
-  "sha256": "4de77e7940ff355c7a8faa8acdc10d225bda4469238859af08a573da94ac02ea",
+  "version": "0.1.0-preview.25",
+  "file": "vendor/voicecan-device-core-0.1.0-preview.25.tgz",
+  "sha256": "dc29dfb904451811dbe2fea1a1bf4b067fc7135e678dbaf17f32a210ca5b3bf0",
   "protocol_abi": "voicecan-v1.3",
   "supported_range": "1.2.x || 1.3.x",
   "conformance_hash": "sha256:0a3aa3b7d35395bc0553a5ed32ded3269582e999160ec27c2f2a188a6d97ecb5",
-  "browser_wasm_digest": "sha256:c6b4e873513d5e48d2811f1270b020a5a68b257d5d81117ffecaeff67b238f04",
-  "node_wasm_digest": "sha256:c6b4e873513d5e48d2811f1270b020a5a68b257d5d81117ffecaeff67b238f04"
+  "browser_wasm_digest": "sha256:4515c62bc921c4c2ac54618438d89afe8e662da8975a5ab3353c2e74bc71d9ce",
+  "node_wasm_digest": "sha256:4515c62bc921c4c2ac54618438d89afe8e662da8975a5ab3353c2e74bc71d9ce"
 }

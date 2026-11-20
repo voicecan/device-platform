@@ -5,8 +5,7 @@ test('diagnostics retain only an approved code, never arbitrary credential-beari
   assert.equal(connectionErrorCode(new Error('WIFI_CONFIGURATION_REJECTED: secret-input')), 'WIFI_CONFIGURATION_REJECTED');
   assert.equal(connectionErrorCode(new Error('secret-input')), 'CONNECTION_FAILED');
   assert.doesNotMatch(connectionAdvice('WIFI_CONFIGURATION_REJECTED'), /incorrect password/);
-  assert.match(connectionAdvice('WIFI_CONFIGURATION_REJECTED'), /A connection was not confirmed/);
-  assert.match(connectionAdvice('WIFI_CONFIGURATION_REJECTED'), /does not identify a wrong password or an incompatible mixed-security network/);
+  assert.match(connectionAdvice('WIFI_CONFIGURATION_REJECTED'), /could not join the target Wi-Fi network/);
   assert.doesNotMatch(connectionAdvice('WIFI_CONFIGURATION_REJECTED'), /not WPA|not legacy WPA/);
 });
 

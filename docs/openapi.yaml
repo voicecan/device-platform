@@ -893,21 +893,27 @@ paths:
       summary: System Admin lists the local firmware repository
       security: [{ sessionCookie: [] }]
       responses: { '200': { description: Local uploaded and officially imported firmware packages } }
+  /admin/firmware-packages/inspect:
+    post:
+      summary: System Admin validates a packaged OTA image and reads its version, payload size and checksum
+      security: [{ sessionCookie: [] }]
+      requestBody:
+        required: true
+        content: { application/octet-stream: { schema: { type: string, format: binary, maxLength: 33554432 } } }
+      responses: { '200': { description: Version, payload size, CRC16 and SHA-256 read from the image header }, '400': { description: The file is not a valid OTA image } }
   /admin/firmware-packages/upload:
     post:
-      summary: System Admin streams a custom firmware binary into the local repository
+      summary: System Admin streams a packaged OTA image into the local repository
       security: [{ sessionCookie: [] }]
       parameters:
         - { in: query, name: hardware_version, required: true, schema: { type: string, maxLength: 64 } }
         - { in: query, name: channel, schema: { type: string, enum: [production, developer], default: production } }
-        - { in: query, name: version, required: true, schema: { type: string, maxLength: 16 } }
-        - { in: query, name: crc16, required: true, schema: { type: integer, minimum: 0, maximum: 65535 } }
         - { in: query, name: max_ble_chunk, schema: { type: integer, minimum: 0, maximum: 1480, default: 0 } }
         - { in: query, name: release_notes, schema: { type: string, maxLength: 2000 } }
       requestBody:
         required: true
-        content: { application/octet-stream: { schema: { type: string, format: binary, maxLength: 134217728 } } }
-      responses: { '201': { description: Firmware stored locally with computed SHA-256 }, '409': { description: Version already exists for hardware and channel } }
+        content: { application/octet-stream: { schema: { type: string, format: binary, maxLength: 33554432 } } }
+      responses: { '201': { description: Payload stored locally with the version and CRC16 read from the image header }, '400': { description: The file is not a valid OTA image }, '409': { description: Version already exists for hardware and channel } }
   /admin/firmware-packages/import-official:
     post:
       summary: System Admin imports and verifies the latest firmware from the configured official source into the local repository
@@ -925,6 +931,12 @@ paths:
       security: [{ sessionCookie: [] }, { groupToken: [devices:read] }]
       parameters: [{ in: path, name: id, required: true, schema: { type: string } }, { in: query, name: channel, schema: { type: string, enum: [production, developer], default: production } }]
       responses: { '200': { description: Verified channel metadata }, '409': { description: Hardware version has not been observed } }
+  /devices/{id}/firmware/ota-progress:
+    get:
+      summary: System Admin reads the live progress of a server-side firmware transfer
+      security: [{ sessionCookie: [] }]
+      parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
+      responses: { '200': { description: Transfer phase (waiting, streaming, verifying), offset, percent and the paced send rate; idle when no transfer runs } }
   /devices/{id}/firmware/package:
     get:
       summary: System Admin downloads a size- and SHA-256-verified local firmware package for nearby BLE transfer

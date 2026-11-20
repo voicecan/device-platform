@@ -477,14 +477,12 @@ const zhCN: Readonly<Record<string, string>> = {
   "Checking connection\u2026": "正在检测…",
   "Connection confirmed": "已确认连接",
   "Connection not confirmed": "未确认连接",
-  "These checks confirm Wi-Fi and this service, not general Internet access.": "仅检测 Wi-Fi 与本服务。\n未检测互联网访问。",
   "Device confirmed Wi-Fi connected": "设备确认 Wi-Fi 已连接",
   "Server confirmed device online": "服务确认设备已上线",
 
   "Connection did not complete": "连接未完成",
   "Advanced options and diagnostics": "高级选项与诊断",
   "Backup and server setup run automatically. Keep this page open until connected.": "备份和服务器设置会自动完成，连接期间请保持页面打开。",
-  "Reconnect Bluetooth": "重新连接蓝牙",
   "Connect and finish": "连接并完成",
   "Wi-Fi name": "Wi-Fi 名称",
   "Use the network your computer is connected to. Enter its name and password below.": "使用电脑所在的网络，填写网络名称和密码。",
@@ -528,7 +526,7 @@ const zhCN: Readonly<Record<string, string>> = {
   'The device confirmed an existing network. Its Wi-Fi name cannot be read. Continue using that network without rewriting settings.': '设备已确认联网，无法读取网络名称。\n继续使用当前网络，不会重写 Wi-Fi 设置。',
   'The new Wi-Fi settings were rejected, but a fresh device reading confirms an existing connection. Use the current Wi-Fi to finish setup, or change the network in advanced options.': '新 Wi-Fi 设置未被接受。\n但设备已确认有可用网络。\n可使用当前网络继续，或在高级选项更新设置。',
   'The latest device reading did not confirm a Wi-Fi connection. Check whether Wi-Fi is enabled and the network is reachable. If settings were just changed, check the network name, security and password.': '刚读取的设备状态未确认 Wi-Fi 连接。请检查设备 Wi-Fi 是否开启、网络是否可用；如果刚修改过设置，再核对网络名称、安全类型和密码。',
-  "The device runtime reported that Wi-Fi settings were rejected. A connection was not confirmed. This error does not identify a wrong password or an incompatible mixed-security network.": "配网库返回“Wi-Fi 设置被拒绝”。\n尚未确认联网，原因未知。\n无法据此判断密码或混合加密有误。",
+  'The device could not join the target Wi-Fi network. Check the network details and try again.': '设备连接目标路由器失败，请检查输入的信息后重试',
   "The server confirmed this device online. You can now sync recordings.": "服务器已确认设备在线，可以开始同步录音。",
   "The device accepted the settings but has not reported Wi-Fi connected. Check network security, signal and credentials before retrying.": "设备已接受设置，但还未报告 Wi-Fi 已连接。请检查网络加密方式、信号和账号信息后重试。",
   "The device confirmed Wi-Fi connected, but this server received no device connection within 60 seconds. Keep the computer and service running. Check that the device can reach the server address, and check firewall or guest-network isolation.": "设备已确认连上 Wi-Fi。\n服务等待 60 秒仍未收到连接。\n请保持电脑和服务运行。\n检查服务地址和防火墙。\n检查是否开启访客网络隔离。",
@@ -868,6 +866,9 @@ const zhCN: Readonly<Record<string, string>> = {
   'Firmware version': '固件版本',
   'Maximum BLE chunk': 'BLE 最大分片',
   'Release notes': '发布说明',
+  'Release notes ({language})': '发布说明（{language}原文）',
+  'Chinese': '中文',
+  'English': '英文',
   'Upload to local repository': '上传到本地仓库',
   'Uploading…': '上传中…',
   'Firmware was uploaded to the local repository.': '固件已上传到本地仓库。',
@@ -876,8 +877,20 @@ const zhCN: Readonly<Record<string, string>> = {
   'Starting…': '启动中…',
   'Reinstall': '重新安装',
   'Install update': '安装更新',
-  'Install through BLE': '通过 BLE 安装',
-  'Install through server': '通过服务端安装',
+  'Install over the server connection': '经由服务器通道安装',
+  'Install over Bluetooth': '经由蓝牙通道安装',
+  'The device is online: the package is streamed over the server connection.': '设备在线：固件经由服务器通道传输。',
+  'The device is offline: the package is sent over Bluetooth, so this browser connects to it first.': '设备不在线：固件经由蓝牙通道传输，浏览器会先连接设备。',
+  'Official firmware {version} is already in the local repository.': '官方固件 {version} 已在本地仓库中。',
+  'Official firmware {version} is already local; the newest local package is {latest}.': '官方固件 {version} 已在本地，本地最新包是 {latest}。',
+  'Waiting for the device to accept the transfer…': '正在等待设备接受传输…',
+  'Verifying the firmware on the device…': '设备正在校验固件…',
+  'Stop the recording before installing firmware.': '请先停止录音，再安装固件。',
+  'Wait for the file transfer to finish before installing firmware.': '请等待文件传输结束，再安装固件。',
+  'Eject the U-disk on the device before installing firmware.': '请先在设备上弹出 U 盘，再安装固件。',
+  'The device was busy. Try again in a moment.': '设备正忙，请稍后重试。',
+  'The device refused the firmware transfer. Try again when it is idle.': '设备拒绝了固件传输，请在设备空闲时重试。',
+  'The device did not accept the firmware transfer. Wait until it is idle and try again.': '设备未接受固件传输，请在设备空闲时重试。',
   'Transferring firmware… {percent}%': '正在传输固件… {percent}%',
   'Firmware was verified through BLE and the device is restarting.': '固件已通过 BLE 完成校验，设备正在重启。',
   'Install firmware {version} from the {channel} channel now?': '现在安装 {channel} 通道的固件 {version} 吗？',
@@ -1104,6 +1117,7 @@ const zhCN: Readonly<Record<string, string>> = {
   'Transport': '传输方式',
   'Updated': '更新时间',
   'Failure detail': '失败详情',
+  'Configuring Wi-Fi settings': '正在配置 Wi-Fi',
   'Retry': '重试',
   'Retrying…': '正在重试…',
   'Recording retry requested.': '已请求重试录音同步。',
@@ -1272,7 +1286,7 @@ const zhCN: Readonly<Record<string, string>> = {
   'Selected device has no GATT server': '所选设备不支持 GATT 连接。',
   'The selected device does not expose the required Voicecan BLE service.': '所选设备未提供 Voicecan 所需的 BLE 服务，请确认设备型号和固件。',
   'The selected device does not expose the required Voicecan BLE service. Confirm the device model and firmware, then try again.': '所选设备未提供 Voicecan 所需的 BLE 服务。请确认设备型号与固件版本后重试。',
-  'The Bluetooth connection ended while discovering the Voicecan service. Keep the device awake and nearby, close other apps connected to it, then retry.': '发现 Voicecan 蓝牙服务时连接已断开。请让设备保持唤醒并靠近电脑，关闭其他正在连接设备的应用，然后重试。',
+  'The Bluetooth connection ended while discovering the Voicecan service. Try the following steps:\n1. Pair the device in this computer\'s Bluetooth settings first.\n2. Keep the device awake and nearby.\n3. Close other apps that are connected to it.\n4. If it still fails after re-pairing, long-press the device button for 8 seconds to restart it, then try again.': '发现 Voicecan 蓝牙服务时连接已断开，请按以下步骤排查：\n1. 先在此电脑的系统蓝牙设置中完成配对。\n2. 让设备保持唤醒并放在附近。\n3. 关闭其他正在连接该设备的应用。\n4. 如果重新配对后仍然失败，请长按设备按键 8 秒重启设备后再试。',
   'Bluetooth pairing or access was rejected. On some computers, such as Macs, you may need to disconnect a previously paired device and forget it in system Bluetooth settings. Then return to this page and use the connect button to try again in the browser. This does not change its server binding.': '蓝牙配对或访问被拒绝。部分电脑（如 Mac）可能需要先在系统蓝牙设置中断开已配对的设备并选择「忽略此设备」。然后回到此页面，点击连接按钮，由浏览器重新发起连接。这不会改变设备与服务器的绑定。',
   'The browser could not inspect the Voicecan BLE service. Reconnect the device and try again.': '浏览器无法读取 Voicecan BLE 服务。请重新连接设备后重试。',
   'The selected device does not expose the required Voicecan BLE characteristics.': '所选设备未提供 Voicecan 所需的 BLE 特征，请确认设备固件版本。',
@@ -1923,9 +1937,41 @@ const zhCN: Readonly<Record<string, string>> = {
   'The platform authorizes the connection through a temporary channel in memory. The binding grant stays off the public service. Configure the network only if the device needs it.': '平台通过内存中的临时通道授权。绑定凭证不会发往公网服务。仅在设备需要时配置网络。',
   'Reopen pairing page': '重新打开连接页',
   'The connector address must use HTTPS or a loopback address.': '连接页必须使用 HTTPS 或本机回环地址。',
-  'Choose firmware file': '选择固件文件',
+  'Current firmware version: {version}': '当前固件版本：{version}',
+  'Check for update': '检查更新',
+  'Install': '安装',
+  'Installing…': '正在安装…',
+  'custom firmware': '自定义固件',
+  'Upgrade': '升级',
+  'Upgrading…': '正在升级…',
+  'Transfer failed': '传输失败',
+  'Verifying…': '设备校验中…',
+  'Rebooting…': '设备重启中…',
+  'Installed': '已完成',
+  'already installed': '已安装',
+  'Upload to repository': '上传到仓库',
+  'The transfer timed out. Try again.': '传输超时，请重试。',
+  'No Bluetooth device was selected.': '未选择蓝牙设备。',
+  'The device sent too many unrelated messages. Try again.': '设备发来过多无关消息，请重试。',
+  'Refresh the device status before uploading firmware.': '请先刷新设备状态，再上传固件。',
+  'Choose OTA image': '选择 OTA 镜像',
   'No file selected': '尚未选择文件',
-  'Choose a firmware file and enter its version and CRC16 checksum.': '请选择固件文件，并填写版本及 CRC16 校验值。',
+  'This file is not a valid OTA image.': '该文件不是合法的 OTA 镜像。',
+  'The file is too small to contain an OTA image header.': '文件太小，不足以包含 OTA 镜像头。',
+  'The file is not an OTA image: the container header is missing.': '文件不是 OTA 镜像：缺少镜像头。',
+  'The OTA image header does not carry a usable version string.': 'OTA 镜像头中的版本号不可用。',
+  'The OTA image header length does not match the file size.': 'OTA 镜像头中的长度与文件大小不一致。',
+  'The OTA image checksum does not match its payload.': 'OTA 镜像的校验值与内容不一致。',
+  'The OTA image header is not consistent with its payload.': 'OTA 镜像头与内容不一致。',
+  'payload {size}': '固件 {size}',
+  'CRC16 {crc}': 'CRC16 {crc}',
+  'image {size}': '镜像 {size}',
+  'Pick the packaged .bin from the firmware build. Its header is checked before anything is stored.': '选择固件工程产出的打包 .bin，落盘前会先校验镜像头。',
+  'over the server connection': '服务器通道',
+  'Bluetooth PAN': '蓝牙 PAN',
+  'Wi-Fi': 'Wi-Fi',
+  'over Bluetooth': '蓝牙通道',
+  'Firmware update started over the server connection. Keep the device powered.': '已通过服务器通道开始固件更新，请保持设备供电。',
 };
 
 const errorMessages: Readonly<Record<string, string>> = {
@@ -1974,7 +2020,8 @@ const errorMessages: Readonly<Record<string, string>> = {
   FILE_LEGAL_HOLD: 'This recording is protected from deletion.',
   RECORDING_NOT_RETRYABLE: 'This recording cannot be retried in its current state. Refresh to check its status.',
   FIRMWARE_VERSION_EXISTS: 'A firmware package with this version already exists.',
-  FIRMWARE_UPLOAD_INCOMPLETE: 'Choose a firmware file and enter its version and CRC16 checksum.',
+  FIRMWARE_UPLOAD_INCOMPLETE: 'Choose an OTA image first.',
+  INVALID_FIRMWARE_IMAGE: 'This file is not a valid OTA image.',
   FIRMWARE_INVALID: 'The firmware package could not be verified. Check the file and try again.',
   OFFICIAL_FIRMWARE_UNAVAILABLE: 'Official firmware is unavailable. Try again later.',
   APPLICATION_CHANNEL_DISABLED: 'Enable the required application channel before continuing.',
@@ -2003,8 +2050,25 @@ const errorMessages: Readonly<Record<string, string>> = {
   RECORDING_CONSENT_REQUIRED: 'Confirm recording content access before continuing.',
 };
 
+/**
+ * Messages may carry a whole troubleshooting block as one catalog entry, optionally
+ * followed by a browser detail line. Match the longest such entry by prefix.
+ */
+const blockMessages = Object.keys(zhCN).filter((key) => key.includes('\n')).sort((a, b) => b.length - a.length);
+function matchBlockMessage(message: string): { key: string; rest: string } | undefined {
+  const whole = message.trim();
+  for (const key of blockMessages) {
+    if (whole === key) return { key, rest: '' };
+    if (whole.startsWith(key + '\n')) return { key, rest: whole.slice(key.length + 1) };
+  }
+  return undefined;
+}
+
 /** Keep server and browser diagnostics separate from copy shown in the interface. */
 export function errorCopy(message: string, fallback = 'Something went wrong. Try again.'): string {
+  const block = matchBlockMessage(message);
+  if (block) return block.rest ? `${block.key}
+${block.rest}` : block.key;
   const summary = message.split('\n', 1)[0]?.trim() ?? '';
   if (!summary || Object.hasOwn(zhCN, summary)) return summary;
   const code = /^(?:Error: )?([A-Z][A-Z0-9_]{2,})(?:\s*:|$)/.exec(summary)?.[1];
@@ -2040,6 +2104,12 @@ export function saveLocale(locale: Locale): void {
 }
 
 export function translate(locale: Locale, message: string, values: Readonly<Record<string, string | number>> = {}): string {
+  const block = matchBlockMessage(message);
+  if (block) {
+    const translatedBlock = locale === 'zh-CN' ? zhCN[block.key]! : block.key;
+    return block.rest ? `${translatedBlock}
+${block.rest}` : translatedBlock;
+  }
   const [summary = message, ...details] = message.split('\n');
   const resourceLabel = Object.hasOwn(resourceLabels, summary) ? resourceLabels[summary] : undefined;
   const template = resourceLabel?.[locale === 'en' ? 0 : 1] ?? (locale === 'zh-CN' && Object.hasOwn(zhCN, summary) ? zhCN[summary]! : locale === 'en' && Object.hasOwn(enUS, summary) ? enUS[summary]! : summary);
