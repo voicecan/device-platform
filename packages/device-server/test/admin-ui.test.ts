@@ -159,7 +159,7 @@ test('public Device UI uses Lit while retaining the Custom Element contract', as
   assert.match(source, /Keep network and continue/);
   assert.match(source, /completeProvisioning/);
   assert.match(source, /this\.compact \? nothing/);
-  assert.match(source, /this\.step < 2 && \(!this\.compact \|\| this\.step === 1\)/);
+  assert.match(source, /!this\.compact && this\.step < 2/);
   assert.match(i18n, /'Bind Voicecan device': '绑定 Voicecan 设备'/);
   assert.match(i18n, /'Device binding grant': '设备绑定凭证'/);
   assert.match(i18n, /'Connect & bind': '连接并绑定'/);

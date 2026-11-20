@@ -140,18 +140,37 @@ test('independent server setup, immutable upload, group isolation and device tra
   assert.equal(publicDeviceAccess.json().data.preferred_device_ws_url, 'ws://8.8.8.8:9443/device/v1/ws');
   assert.deepEqual(publicDeviceAccess.json().data.device_ws_urls[0], { url: 'ws://8.8.8.8:9443/device/v1/ws', host: '8.8.8.8', preferred: true });
 
-  const firmwareContent = Buffer.from('custom firmware fixture');
-  const firmwareUploadUrl = '/api/v1/admin/firmware-packages/upload?hardware_version=HW-TEST&channel=developer&version=v0.5.4-dev&crc16=4660&max_ble_chunk=180&release_notes=Local%20fixture';
-  const firmwareUpload = await app.inject({ method: 'POST', url: firmwareUploadUrl, headers: { ...adminHeaders, 'content-type': 'application/octet-stream', 'content-length': String(firmwareContent.length) }, payload: firmwareContent });
-  assert.equal(firmwareUpload.statusCode, 201, firmwareUpload.body);
-  assert.equal(firmwareUpload.json().data.package_size, firmwareContent.length);
-  assert.equal(firmwareUpload.json().data.source, 'uploaded');
-  assert.deepEqual(await readFile(join(config.firmwareDir, firmwareUpload.json().data.object_path)), firmwareContent);
-  const duplicateFirmware = await app.inject({ method: 'POST', url: firmwareUploadUrl, headers: { ...adminHeaders, 'content-type': 'application/octet-stream' }, payload: firmwareContent });
-  assert.equal(duplicateFirmware.statusCode, 409, duplicateFirmware.body);
+  // The reviewed core inspects and validates a packaged image but cannot build
+  // one, so the accepted upload path needs a real build artifact:
+  //   VOICECAN_OTA_IMAGE=/path/to/b100_ota.bin npm test -w @voicecan/device-server
+  const unPackagedFirmware = Buffer.from('custom firmware fixture');
+  const rejectedInspect = await app.inject({ method: 'POST', url: '/api/v1/admin/firmware-packages/inspect', headers: { ...adminHeaders, 'content-type': 'application/octet-stream' }, payload: unPackagedFirmware });
+  assert.equal(rejectedInspect.statusCode, 400, rejectedInspect.body);
+  assert.equal(rejectedInspect.json().code, 'INVALID_FIRMWARE_IMAGE');
+  const rejectedUpload = await app.inject({ method: 'POST', url: '/api/v1/admin/firmware-packages/upload?hardware_version=HW-TEST&channel=developer', headers: { ...adminHeaders, 'content-type': 'application/octet-stream' }, payload: unPackagedFirmware });
+  assert.equal(rejectedUpload.statusCode, 400, rejectedUpload.body);
+  assert.equal(rejectedUpload.json().code, 'INVALID_FIRMWARE_IMAGE');
   const firmwareList = await app.inject({ method: 'GET', url: '/api/v1/admin/firmware-packages', headers: adminHeaders });
   assert.equal(firmwareList.statusCode, 200, firmwareList.body);
-  assert.equal(firmwareList.json().data[0].version, 'v0.5.4-dev');
+  assert.deepEqual(firmwareList.json().data, []);
+  const otaImagePath = process.env.VOICECAN_OTA_IMAGE;
+  if (otaImagePath) {
+    const image = await readFile(otaImagePath);
+    const inspected = await app.inject({ method: 'POST', url: '/api/v1/admin/firmware-packages/inspect', headers: { ...adminHeaders, 'content-type': 'application/octet-stream' }, payload: image });
+    assert.equal(inspected.statusCode, 200, inspected.body);
+    const parsed = inspected.json().data as { version: string; payload_size: number; image_size: number };
+    assert.ok(parsed.version.length > 0);
+    assert.ok(parsed.image_size > parsed.payload_size);
+    const uploadUrl = '/api/v1/admin/firmware-packages/upload?hardware_version=HW-TEST&channel=developer&max_ble_chunk=180&release_notes=Local%20fixture';
+    const uploaded = await app.inject({ method: 'POST', url: uploadUrl, headers: { ...adminHeaders, 'content-type': 'application/octet-stream', 'content-length': String(image.length) }, payload: image });
+    assert.equal(uploaded.statusCode, 201, uploaded.body);
+    assert.equal(uploaded.json().data.version, parsed.version);
+    assert.equal(uploaded.json().data.package_size, parsed.payload_size);
+    assert.equal(uploaded.json().data.source, 'uploaded');
+    assert.equal((await readFile(join(config.firmwareDir, uploaded.json().data.object_path))).length, parsed.payload_size);
+    const duplicate = await app.inject({ method: 'POST', url: uploadUrl, headers: { ...adminHeaders, 'content-type': 'application/octet-stream' }, payload: image });
+    assert.equal(duplicate.statusCode, 409, duplicate.body);
+  }
   const officialContent = Buffer.from('official firmware fixture'); const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input) => {
     const url = String(input);

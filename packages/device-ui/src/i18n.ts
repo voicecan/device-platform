@@ -11,14 +11,14 @@ const zhCN: Readonly<Record<string, string>> = {
   "Checking connection\u2026": "正在检测…",
   "Connection confirmed": "已确认连接",
   "Connection not confirmed": "未确认连接",
-  "These checks confirm Wi-Fi and this service, not general Internet access.": "仅检测 Wi-Fi 与本服务。\n未检测互联网访问。",
   "Device confirmed Wi-Fi connected": "设备确认 Wi-Fi 已连接",
   "Server confirmed device online": "服务确认设备已上线",
 
   "Server setup is automatic. Device details open after connection is confirmed.": "自动设置服务，确认上线后进入详情。",
   "Connecting your device": "正在连接设备",
   "Advanced options": "高级选项",
-  "Reconnect Bluetooth": "重新连接蓝牙",
+  "Configuring Wi-Fi settings": "正在配置 Wi-Fi",
+  "Retry": "重试",
   "Connect and finish": "连接并完成",
   "Use the same Wi-Fi as your computer. Enter its name and password.": "使用电脑所在的 Wi-Fi，填写网络名称和密码。",
   "Wi-Fi name": "Wi-Fi 名称",
@@ -68,7 +68,7 @@ const zhCN: Readonly<Record<string, string>> = {
   'Bluetooth device disconnected': '蓝牙设备已断开连接。',
   'The selected device does not expose the required Voicecan BLE service.': '所选设备未提供 Voicecan 所需的 BLE 服务，请确认设备型号和固件。',
   'The selected device does not expose the required Voicecan BLE service. Confirm the device model and firmware, then try again.': '所选设备未提供 Voicecan 所需的 BLE 服务。请确认设备型号与固件版本后重试。',
-  'The Bluetooth connection ended while discovering the Voicecan service. Keep the device awake and nearby, close other apps connected to it, then retry.': '发现 Voicecan 蓝牙服务时连接已断开。请让设备保持唤醒并靠近电脑，关闭其他正在连接设备的应用，然后重试。',
+  'The Bluetooth connection ended while discovering the Voicecan service. Try the following steps:\n1. Pair the device in this computer\'s Bluetooth settings first.\n2. Keep the device awake and nearby.\n3. Close other apps that are connected to it.\n4. If it still fails after re-pairing, long-press the device button for 8 seconds to restart it, then try again.': '发现 Voicecan 蓝牙服务时连接已断开，请按以下步骤排查：\n1. 先在此电脑的系统蓝牙设置中完成配对。\n2. 让设备保持唤醒并放在附近。\n3. 关闭其他正在连接该设备的应用。\n4. 如果重新配对后仍然失败，请长按设备按键 8 秒重启设备后再试。',
   'Bluetooth pairing or access was rejected. On some computers, such as Macs, you may need to disconnect a previously paired device and forget it in system Bluetooth settings. Then return to this page and use the connect button to try again in the browser. This does not change its server binding.': '蓝牙配对或访问被拒绝。部分电脑（如 Mac）可能需要先在系统蓝牙设置中断开已配对的设备并选择「忽略此设备」。然后回到此页面，点击连接按钮，由浏览器重新发起连接。这不会改变设备与服务器的绑定。',
   'The browser could not inspect the Voicecan BLE service. Reconnect the device and try again.': '浏览器无法读取 Voicecan BLE 服务。请重新连接设备后重试。',
   'The selected device does not expose the required Voicecan BLE characteristics.': '所选设备未提供 Voicecan 所需的 BLE 特征，请确认设备固件版本。',
@@ -154,7 +154,7 @@ const zhCN: Readonly<Record<string, string>> = {
   'Server offline': '服务器离线',
   'Unknown model': '未知型号',
   'Nearby connection': '近场连接',
-  'The device runtime reported that Wi-Fi settings were rejected. A connection was not confirmed. This error does not identify a wrong password or an incompatible mixed-security network.': '配网库返回“Wi-Fi 设置被拒绝”。\n尚未确认联网，原因未知。\n无法据此判断密码或混合加密有误。',
+  'The device could not join the target Wi-Fi network. Check the network details and try again.': '设备连接目标路由器失败，请检查输入的信息后重试',
   'Wi-Fi configuration': 'Wi-Fi 配置',
   'Server connection': '服务器连接',
   'Waiting for server': '等待服务器上线',
@@ -251,7 +251,7 @@ const errorMessages: Readonly<Record<string, string>> = {
   NATIVE_EXECUTOR_ACTIVE: 'The device is being set up in another window or in the app. Continue there or return to Task history.',
   SERVER_ONLINE_TIMEOUT: 'The device did not confirm its server connection before the timeout',
   NETWORK_AVAILABLE_TIMEOUT: 'The device network did not become available before the timeout',
-  WIFI_CONFIGURATION_REJECTED: 'The device runtime reported that Wi-Fi settings were rejected. A connection was not confirmed. This error does not identify a wrong password or an incompatible mixed-security network.',
+  WIFI_CONFIGURATION_REJECTED: 'The device could not join the target Wi-Fi network. Check the network details and try again.',
   GATT_OPERATION_TIMEOUT: 'The device stopped responding. Keep it awake and nearby, then retry.',
   TRANSFER_OUT_TOKEN_INVALID: 'The transfer grant is invalid or expired. Request a new grant from the original server.',
   TRANSFER_OUT_SESSION_NOT_FOUND: 'The transfer grant is invalid or expired. Request a new grant from the original server.',
@@ -259,8 +259,22 @@ const errorMessages: Readonly<Record<string, string>> = {
   TRANSFER_OUT_FAILED: 'Device transfer-out failed without changing server ownership',
 };
 
+/** Messages may carry a whole troubleshooting block as one catalog entry. */
+const blockMessages = Object.keys(zhCN).filter((key) => key.includes('\n')).sort((a, b) => b.length - a.length);
+function matchBlockMessage(message: string): { key: string; rest: string } | undefined {
+  const whole = message.trim();
+  for (const key of blockMessages) {
+    if (whole === key) return { key, rest: '' };
+    if (whole.startsWith(key + '\n')) return { key, rest: whole.slice(key.length + 1) };
+  }
+  return undefined;
+}
+
 export function deviceUiErrorCopy(error: unknown, fallback = 'Device binding failed'): string {
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  const block = matchBlockMessage(message);
+  if (block) return block.rest ? `${block.key}
+${block.rest}` : block.key;
   const summary = message.split('\n', 1)[0]?.trim() ?? '';
   const explicitCode = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : undefined;
   const code = explicitCode ?? /^(?:Error: )?([A-Z][A-Z0-9_]{2,})(?:\s*:|$)/.exec(summary)?.[1];
@@ -274,6 +288,13 @@ export function normalizeDeviceUiLocale(locale: string | undefined): DeviceUiLoc
 }
 
 export function deviceUiText(locale: DeviceUiLocale, message: string, values: Readonly<Record<string, string | number>> = {}): string {
+  const block = matchBlockMessage(message);
+  if (block) {
+    const catalog = locale === 'zh-CN' ? zhCN : englishStatus;
+    const translatedBlock = Object.hasOwn(catalog, block.key) ? catalog[block.key]! : block.key;
+    return block.rest ? `${translatedBlock}
+${block.rest}` : translatedBlock;
+  }
   const [summary = message, ...details] = message.split('\n');
   const catalog = locale === 'zh-CN' ? zhCN : englishStatus;
   const template = Object.hasOwn(catalog, summary) ? catalog[summary]! : summary;

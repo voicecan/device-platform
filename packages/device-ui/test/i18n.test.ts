@@ -19,8 +19,8 @@ test('device binding copy distinguishes binding from network setup', () => {
 
 test('GATT discovery disconnect guidance is localized without hiding browser details', () => {
   assert.equal(
-    deviceUiText('zh-CN', 'The Bluetooth connection ended while discovering the Voicecan service. Keep the device awake and nearby, close other apps connected to it, then retry.\nNetworkError: GATT Server is disconnected.'),
-    '发现 Voicecan 蓝牙服务时连接已断开。请让设备保持唤醒并靠近电脑，关闭其他正在连接设备的应用，然后重试。\nNetworkError: GATT Server is disconnected.',
+    deviceUiText('zh-CN', 'The Bluetooth connection ended while discovering the Voicecan service. Try the following steps:\n1. Pair the device in this computer\'s Bluetooth settings first.\n2. Keep the device awake and nearby.\n3. Close other apps that are connected to it.\n4. If it still fails after re-pairing, long-press the device button for 8 seconds to restart it, then try again.\nNetworkError: GATT Server is disconnected.'),
+    '发现 Voicecan 蓝牙服务时连接已断开，请按以下步骤排查：\n1. 先在此电脑的系统蓝牙设置中完成配对。\n2. 让设备保持唤醒并放在附近。\n3. 关闭其他正在连接该设备的应用。\n4. 如果重新配对后仍然失败，请长按设备按键 8 秒重启设备后再试。\nNetworkError: GATT Server is disconnected.',
   );
 });
 

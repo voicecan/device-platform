@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { DeviceControl, FileDescriptor, GatewayEvent, GatewayProtocolCore } from '@voicecan/device-core';
 import type { Database, SqlStatement } from './database.js';
 import { capabilityVersion, mapPublicCommand, recordingEventFacts, reviewedRecordingMedia } from './public-contract.js';
+import { capOtaRate, nextOtaRate, otaPacingDefaults, otaPacingCooldownWindows, otaPanRateCap, otaWindowBudgetBytes, shouldResumeTransfer } from './ota-pacing.js';
 
 type Row = Record<string, unknown>;
 type GatewaySocket = {
@@ -130,14 +131,17 @@ const transferRelayNoProgressDefaultMs = 15_000;
 const transferMinimumBytesPerSecond = 16 * 1_024;
 const inboundQueueHighWatermarkBytes = 128 * 1024;
 // OTA is pushed Server -> Device. The Device's WSS PDU caps the data payload at
-// 1484 bytes, so 1480 leaves a 4-byte margin. The Device does not ack each chunk (its receive
-// queue is depth 10 and it re-requests an offset only on overflow), so the Server
-// streams the whole image in batches and only yields between batches. A single
-// setTimeout(1) per chunk costs ~10 ms of event-loop scheduling, which caps the
-// stream at ~110 KB/s; batching amortizes that cost.
+// 1484 bytes, so 1480 leaves a 4-byte margin. Pacing is adaptive (see
+// ota-pacing.ts): the only feedback the Device offers is a re-request of an
+// offset after its receive queue overflows, so the send rate probes upward and
+// halves when that happens instead of assuming a fixed link speed.
 const otaChunkSize = 1_480;
-const otaStreamBatch = 8;
-const otaStreamIntervalMs = 1;
+// The Device drops packets it cannot process and then leaves its receive loop
+// on its own (it reports XFER_INCOMP, or simply stops consuming). Re-sending the
+// transfer request makes it continue from the offset it already stored, so the
+// lane resumes instead of failing while the offset keeps moving.
+const otaResumeAttempts = 8;
+const otaResumeStallMs = 5_000;
 const inboundQueueLowWatermarkBytes = 64 * 1024;
 const inboundQueueHardLimitBytes = 512 * 1024;
 
@@ -226,8 +230,9 @@ class DeviceActor {
   #controlQueue: Array<{ commandId: string; input: DeviceControl }> = [];
   #activeControl: { commandId: string; input: DeviceControl } | null = null;
   #recordingStatusRefreshPending = false;
-  #activeOta: { commandId: string; firmware: GatewayOtaPackage; nextOffset: number; streaming: boolean; approved: boolean; offsetReceived: boolean } | null = null;
+  #activeOta: { commandId: string; firmware: GatewayOtaPackage; nextOffset: number; streaming: boolean; approved: boolean; offsetReceived: boolean; startedAt: string; rate: number; overloaded: boolean; cooldown: number; sawLoss: boolean; link: 'wifi' | 'pan' | 'unknown'; rateCap: number | null; resumeAttempts: number; resumeOffset: number; lastProgressAt: number } | null = null;
   #otaTimer: ReturnType<typeof setTimeout> | null = null;
+  #otaStallTimer: ReturnType<typeof setTimeout> | null = null;
   #livenessTimer: ReturnType<typeof setInterval> | null = null;
   #lastInboundAt = Date.now();
   #livenessOffline = false;
@@ -444,7 +449,7 @@ class DeviceActor {
     if (result.response) this.socket.send(result.response);
   }
 
-  close(): void { this.#closed = true; this.#activeStatusRequest = null; this.#resolveBindReady(); clearTimeout(this.#bindTimer); if (this.#livenessTimer) clearInterval(this.#livenessTimer); if (this.#inventoryTimer) clearTimeout(this.#inventoryTimer); if (this.#transferTimer) clearTimeout(this.#transferTimer); if (this.#transferGapTimer) clearTimeout(this.#transferGapTimer); if (this.#busyRetryTimer) clearTimeout(this.#busyRetryTimer); if (this.#statusTimer) clearInterval(this.#statusTimer); if (this.#statusQueryTimer) clearTimeout(this.#statusQueryTimer); if (this.#controlTimer) clearTimeout(this.#controlTimer); if (this.#otaTimer) clearTimeout(this.#otaTimer); this.debug('device gateway actor closed', { device_id: this.deviceId, connection_epoch: this.connectionEpoch, confirmed: this.#confirmed }); }
+  close(): void { this.#closed = true; this.#activeStatusRequest = null; this.#resolveBindReady(); clearTimeout(this.#bindTimer); if (this.#livenessTimer) clearInterval(this.#livenessTimer); if (this.#inventoryTimer) clearTimeout(this.#inventoryTimer); if (this.#transferTimer) clearTimeout(this.#transferTimer); if (this.#transferGapTimer) clearTimeout(this.#transferGapTimer); if (this.#busyRetryTimer) clearTimeout(this.#busyRetryTimer); if (this.#statusTimer) clearInterval(this.#statusTimer); if (this.#statusQueryTimer) clearTimeout(this.#statusQueryTimer); if (this.#controlTimer) clearTimeout(this.#controlTimer); if (this.#otaTimer) clearTimeout(this.#otaTimer); if (this.#otaStallTimer) clearTimeout(this.#otaStallTimer); this.debug('device gateway actor closed', { device_id: this.deviceId, connection_epoch: this.connectionEpoch, confirmed: this.#confirmed }); }
   supersede(): void { this.close(); this.socket.close(4001, 'connection superseded'); }
 
   async requestIncrementalInventory(commandId: string): Promise<boolean> {
@@ -529,9 +534,11 @@ class DeviceActor {
     const startedAt = timestamp();
     const changed = await this.db.run("UPDATE commands SET status='running',started_at=?,resource_version=resource_version+1,updated_at=? WHERE id=? AND status='dispatched' AND connection_epoch=?", [startedAt, startedAt, commandId, this.connectionEpoch]);
     if (changed.changes !== 1) return false;
-    this.#activeOta = { commandId, firmware, nextOffset: 0, streaming: false, approved: false, offsetReceived: false };
+    const link = await this.#otaLink();
+    this.#activeOta = { commandId, firmware, nextOffset: 0, streaming: false, approved: false, offsetReceived: false, startedAt, rate: otaPacingDefaults.startBytesPerSecond, overloaded: false, cooldown: 0, sawLoss: false, link, rateCap: link === 'pan' ? otaPanRateCap : null, resumeAttempts: 0, resumeOffset: 0, lastProgressAt: Date.now() };
     this.socket.send(this.core.requestOta({ version: firmware.version, size: firmware.size, crc16: firmware.crc16, ...(firmware.force === undefined ? {} : { force: firmware.force }) }));
     this.#otaTimer = setTimeout(() => { this.#background(this.#finishOta(false, 'DEVICE_OTA_TIMEOUT')); }, 15 * 60_000); this.#otaTimer.unref();
+    this.#armOtaStall();
     this.debug('device OTA requested', { device_id: this.deviceId, command_id: commandId, version: firmware.version, firmware_size: firmware.size, firmware_crc16: firmware.crc16, connection_epoch: this.connectionEpoch });
     return true;
   }
@@ -745,8 +752,11 @@ class DeviceActor {
     if (event.kind === 'ota_check') {
       if (!this.#activeOta) return;
       if (event.result === 0) { this.#activeOta.approved = true; this.#startOtaStream(); this.debug('device accepted OTA', { device_id: this.deviceId, command_id: this.#activeOta.commandId }); return; }
+      // Already-current keeps its own success code; every other refusal is named
+      // after the platform state it most likely came from, so the operator gets
+      // a reason instead of a raw device code.
       if (event.result === 1) { await this.#finishOta(true, 'OTA_ALREADY_CURRENT'); return; }
-      await this.#finishOta(false, `DEVICE_OTA_CHECK_${event.result.toString(16).padStart(2, '0').toUpperCase()}`); return;
+      await this.#finishOta(false, await this.#otaRefusalCode()); return;
     }
     if (event.kind === 'ota_transfer_request') {
       const active = this.#activeOta; if (!active) return;
@@ -755,6 +765,12 @@ class DeviceActor {
       // specific offset when its receive queue overflows (flow control). Treat
       // every request as "resume streaming from this offset": rewind nextOffset
       // and make sure the stream is running.
+      // A rewind means the Device dropped data: the current rate is too fast.
+      if (event.offset < active.nextOffset) {
+        active.overloaded = true; active.sawLoss = true;
+        active.rate = nextOtaRate(active.rate, true);
+        this.debug('device OTA flow control', { device_id: this.deviceId, command_id: active.commandId, requested_offset: event.offset, sent_offset: active.nextOffset, rate_bytes_per_second: active.rate }, 'warn');
+      }
       active.nextOffset = event.offset;
       active.offsetReceived = true;
       this.#startOtaStream();
@@ -765,6 +781,9 @@ class DeviceActor {
       if ((event.result === 0 || event.result === 2) && (!this.#activeOta.approved || !this.#activeOta.offsetReceived || this.#activeOta.nextOffset !== this.#activeOta.firmware.size)) { await this.#finishOta(false, 'DEVICE_OTA_PREMATURE_STATUS'); return; }
       if (event.result === 0) { await this.#finishOta(true, 'OTA_VALIDATED'); return; }
       if (event.result === 2) { await this.#finishOta(true, 'OTA_REBOOTING'); return; }
+      // 4 = transfer incomplete: the Device dropped data and stopped consuming.
+      // Ask it to continue from its stored offset before giving up.
+      if (event.result === 4 && await this.#resumeOta()) return;
       await this.#finishOta(false, `DEVICE_OTA_STATUS_${event.result.toString(16).padStart(2, '0').toUpperCase()}`); return;
     }
     if (event.kind === 'filesystem_ready') {
@@ -1426,9 +1445,81 @@ class DeviceActor {
     await this.#startNextControl(); this.#startNextInventory(); await this.#startNextTransfer();
   }
 
+  async #otaRefusalCode(): Promise<string> {
+    if (this.#activeTransfer || this.#transferQueue.length > 0) return 'DEVICE_OTA_TRANSFERRING';
+    try {
+      const status = await this.db.get<Row>('SELECT record_state,usb_state FROM device_status WHERE device_id=?', [this.deviceId]);
+      const recordState = Number(status?.record_state ?? 0); const usbState = Number(status?.usb_state ?? 0);
+      if (recordState === 1 || recordState === 2) return 'DEVICE_OTA_RECORDING';
+      if (usbState === 2) return 'DEVICE_OTA_UDISK_MODE';
+    } catch (error) {
+      this.debug('device OTA refusal lookup failed', { device_id: this.deviceId, error: error instanceof Error ? error.message : String(error) }, 'warn');
+    }
+    return 'DEVICE_OTA_REJECTED';
+  }
+
+  /** Fires when the Device stops consuming: it dropped packets and left its loop. */
+  /**
+   * A Bluetooth PAN relay carries ~80 KB/s while a Wi-Fi join carries megabytes,
+   * so the pacing ceiling depends on how the Device reaches this server.
+   */
+  async #otaLink(): Promise<'wifi' | 'pan' | 'unknown'> {
+    try {
+      const status = await this.db.get<Row>('SELECT wifi_state,wifi_mode FROM device_status WHERE device_id=?', [this.deviceId]);
+      if (!status) return 'unknown';
+      // This actor only exists while the Device holds a WebSocket to this server.
+      // A Wi-Fi join (STA) means that socket runs over Wi-Fi; without one the only
+      // remaining path is the Bluetooth PAN relay.
+      const wifiSta = Number(status.wifi_state ?? 0) === 1 && Number(status.wifi_mode ?? 0) === 2;
+      return wifiSta ? 'wifi' : 'pan';
+    } catch (error) {
+      this.debug('device OTA link lookup failed', { device_id: this.deviceId, error: error instanceof Error ? error.message : String(error) }, 'warn');
+      return 'unknown';
+    }
+  }
+
+  #armOtaStall(): void {
+    if (this.#otaStallTimer) clearTimeout(this.#otaStallTimer);
+    this.#otaStallTimer = setTimeout(() => {
+      this.#otaStallTimer = null;
+      this.#background((async () => {
+        const active = this.#activeOta;
+        if (!active) return;
+        // Keep watching while the lane is open: silence during the approval or
+        // verification phase is normal, silence while streaming is not.
+        if (!active.streaming) { if (!this.#closed) this.#armOtaStall(); return; }
+        if (Date.now() - active.lastProgressAt < otaResumeStallMs) { this.#armOtaStall(); return; }
+        if (await this.#resumeOta()) return;
+        // Nothing left to resume (no progress or budget spent): keep watching so
+        // a later rewind can still benefit.
+        if (!this.#closed) this.#armOtaStall();
+      })());
+    }, otaResumeStallMs);
+    this.#otaStallTimer.unref();
+  }
+
+  /**
+   * Re-sends the transfer request so the Device continues from the offset it
+   * stored. Refused when the previous attempt made no progress, which keeps a
+   * genuinely broken image from looping.
+   */
+  async #resumeOta(): Promise<boolean> {
+    const active = this.#activeOta;
+    if (!active || this.#closed || !this.#confirmed) return false;
+    if (!shouldResumeTransfer({ attempts: active.resumeAttempts, nextOffset: active.nextOffset, resumeOffset: active.resumeOffset, maxAttempts: otaResumeAttempts })) return false;
+    active.resumeAttempts += 1;
+    active.resumeOffset = active.nextOffset;
+    active.approved = false; active.offsetReceived = false; active.streaming = false; active.overloaded = false;
+    this.socket.send(this.core.requestOta({ version: active.firmware.version, size: active.firmware.size, crc16: active.firmware.crc16, ...(active.firmware.force === undefined ? {} : { force: active.firmware.force }) }));
+    this.debug('device OTA resume requested', { device_id: this.deviceId, command_id: active.commandId, resume_attempt: active.resumeAttempts, next_offset: active.nextOffset, firmware_size: active.firmware.size }, 'warn');
+    this.#armOtaStall();
+    return true;
+  }
+
   async #finishOta(succeeded: boolean, code: string): Promise<void> {
     const active = this.#activeOta; if (!active) return;
     if (this.#otaTimer) { clearTimeout(this.#otaTimer); this.#otaTimer = null; }
+    if (this.#otaStallTimer) { clearTimeout(this.#otaStallTimer); this.#otaStallTimer = null; }
     const completedAt = timestamp();
     const changed = await this.db.run("UPDATE commands SET status=?,result_code=?,error_code=?,completed_at=?,resource_version=resource_version+1,updated_at=? WHERE id=? AND status IN ('dispatched','running') AND connection_epoch=?", [succeeded ? 'succeeded' : 'failed', succeeded ? code : null, succeeded ? null : code, completedAt, completedAt, active.commandId, this.connectionEpoch]);
     if (changed.changes === 1) { const [command, device] = await Promise.all([this.db.get<Row>('SELECT * FROM commands WHERE id=?', [active.commandId]), this.db.get<Row>('SELECT * FROM devices WHERE id=?', [this.deviceId])]); if (command && device) await this.emitEvent(device, succeeded ? 'command.succeeded' : 'command.failed', { command: mapPublicCommand(command) }); }
@@ -1450,17 +1541,31 @@ class DeviceActor {
     while (true) {
       const active = this.#activeOta;
       if (!active || !active.streaming) return;
-      for (let index = 0; index < otaStreamBatch; index += 1) {
+      active.overloaded = false;
+      const windowStart = performance.now();
+      let budget = otaWindowBudgetBytes(active.rate, otaChunkSize);
+      while (budget > 0) {
         const offset = active.nextOffset;
         if (offset >= active.firmware.size) { active.streaming = false; return; }
         const end = Math.min(offset + otaChunkSize, active.firmware.size);
         const content = active.firmware.content.slice(offset, end);
         active.nextOffset = end;
+        active.lastProgressAt = Date.now();
         this.socket.send(this.core.createOtaChunk({ offset, content }));
         this.debug('device OTA chunk sent', { device_id: this.deviceId, command_id: active.commandId, offset, bytes: content.byteLength, firmware_size: active.firmware.size });
+        budget -= content.byteLength;
         if (end >= active.firmware.size) { active.streaming = false; return; }
+        // A rewind during this window already lowered the rate; stop early so
+        // the retransmitted range does not compete with fresh chunks.
+        if (active.overloaded) break;
       }
-      await new Promise<void>((resolve) => setTimeout(resolve, otaStreamIntervalMs));
+      const remaining = otaPacingDefaults.windowMs - (performance.now() - windowStart);
+      if (remaining > 0) await new Promise<void>((resolve) => setTimeout(resolve, Math.ceil(remaining)));
+      // Hold the rate for a few windows after a loss: immediately probing again
+      // would refill the buffer that just overflowed.
+      if (active.overloaded) { active.cooldown = otaPacingCooldownWindows; active.sawLoss = true; }
+      else if (active.cooldown > 0) active.cooldown -= 1;
+      else active.rate = capOtaRate(nextOtaRate(active.rate, false, otaPacingDefaults, active.sawLoss), active.rateCap);
     }
   }
 
@@ -1485,6 +1590,14 @@ class DeviceActor {
   }
 
   hasActiveTransfer(): boolean { return this.#activeTransfer !== null || this.#activeOta !== null; }
+
+  otaSnapshot(): { command_id: string; version: string; total_bytes: number; transferred_bytes: number; started_at: string; accepted: boolean; phase: 'waiting' | 'streaming' | 'verifying'; rate_bytes_per_second: number; link: 'wifi' | 'pan' | 'unknown' } | null {
+    const active = this.#activeOta;
+    if (!active) return null;
+    const transferred = Math.min(active.nextOffset, active.firmware.size);
+    const phase = !active.approved ? 'waiting' : transferred < active.firmware.size ? 'streaming' : 'verifying';
+    return { command_id: active.commandId, version: active.firmware.version, total_bytes: active.firmware.size, transferred_bytes: transferred, started_at: active.startedAt, accepted: active.approved, phase, rate_bytes_per_second: active.rate, link: active.link };
+  }
 }
 
 export class DeviceGateway {
@@ -1627,6 +1740,10 @@ export class DeviceGateway {
   }
 
   hasActiveTransfer(deviceId: string): boolean { return this.#actors.get(deviceId)?.hasActiveTransfer() ?? false; }
+
+  otaProgress(deviceId: string): { command_id: string; version: string; total_bytes: number; transferred_bytes: number; started_at: string; accepted: boolean; phase: 'waiting' | 'streaming' | 'verifying'; rate_bytes_per_second: number; link: 'wifi' | 'pan' | 'unknown' } | null {
+    return this.#actors.get(deviceId)?.otaSnapshot() ?? null;
+  }
 
   async setRecordingSelection(deviceId: string, fileIds: readonly string[] | null, ownershipEpoch: number): Promise<RecordingSelectionResult> {
     return this.#actors.get(deviceId)?.setRecordingSelection(fileIds, ownershipEpoch) ?? 'offline';

@@ -10,7 +10,7 @@ import cookie from '@fastify/cookie';
 import websocket from '@fastify/websocket';
 import { API_VERSION, normalizeOpenPlatformPermissions, type AuthUser, type Device, type DeviceControl, type DeviceStatusSnapshot, type RecordingFile } from '@voicecan/contracts';
 import { AccessDeniedError, isGroupViewer, requireGroup, requireGroupAdmin, requireGroupReader, requireScope, requireSystemAdmin, sqlGroupGuard, type AccessContext } from '@voicecan/access-control';
-import { loadNodeGatewayCore, prepareFirmwarePackage } from '@voicecan/device-core/node';
+import { inspectFirmwarePackage, loadNodeGatewayCore, prepareFirmwarePackage } from '@voicecan/device-core/node';
 import { currentDeviceAdvertiseHosts, detectedAdvertiseHosts, type ServerConfig } from './config.js';
 import { DatabaseActor, type Database, type SqlStatement } from './database.js';
 import { EventDispatcher, validateWebhookUrl } from './events.js';
@@ -29,6 +29,8 @@ import { registerQuickStudioRoutes } from './studio-quick-connect.js';
 import { registerQuickMcpRoutes } from './mcp-quick-connect.js';
 import { BlockList, isIP } from 'node:net';
 import { mapPublicCommand, mapPublicRecording, recordingEventFacts, recordingFilename, reviewedRecordingMedia } from './public-contract.js';
+import { firmwarePackageProblemMessage, maximumFirmwareImageBytes } from './firmware-package.js';
+import { compareFirmwareVersions, pickLatestFirmware } from './firmware-version.js';
 import { createServerLogger } from './logging.js';
 import { NativeHandoffError, registerNativeHandoffRoutes } from './native-handoff.js';
 import { RecoveryBackups } from './recovery-backup.js';
@@ -113,12 +115,24 @@ function mapLocalFirmware(row: Row, currentVersion?: unknown): LocalFirmware {
   return {
     id: String(row.id), version: String(row.version), hw_version: String(row.hardware_version), release_channel: String(row.release_channel) as FirmwareChannel,
     source: String(row.source) as LocalFirmware['source'], release_notes: String(row.release_notes ?? ''), package_size: Number(row.package_size), checksum: String(row.checksum), crc16: Number(row.crc16), max_ble_chunk: Number(row.max_ble_chunk),
-    is_required: false, published_at: row.published_at === null || row.published_at === undefined ? null : String(row.published_at), up_to_date: String(currentVersion ?? '') === String(row.version), file_url: '', object_path: String(row.object_path), status: String(row.status) as LocalFirmware['status'], created_at: String(row.created_at),
+    is_required: false, published_at: row.published_at === null || row.published_at === undefined ? null : String(row.published_at), up_to_date: String(currentVersion ?? '') !== '' && compareFirmwareVersions(String(currentVersion), String(row.version)) >= 0, file_url: '', object_path: String(row.object_path), status: String(row.status) as LocalFirmware['status'], created_at: String(row.created_at),
   };
 }
 
+/** A package the operator picked explicitly (custom uploads may be older than the newest). */
+async function localFirmwareById(db: Database, firmwareId: string, hardwareVersion: string, channel: FirmwareChannel, currentVersion?: unknown): Promise<LocalFirmware> {
+  const row = await db.get<Row>("SELECT * FROM firmware_packages WHERE id=? AND status='active'", [firmwareId]);
+  if (!row) throw new HttpError(404, 'FIRMWARE_NOT_FOUND', 'The selected firmware package is not available.');
+  if (String(row.hardware_version) !== hardwareVersion) throw new HttpError(409, 'FIRMWARE_HARDWARE_MISMATCH', 'The selected firmware package targets different hardware.');
+  if (String(row.release_channel) !== channel) throw new HttpError(409, 'FIRMWARE_CHANNEL_MISMATCH', 'The selected firmware package belongs to another release channel.');
+  return mapLocalFirmware(row, currentVersion);
+}
+
 async function latestLocalFirmware(db: Database, hardwareVersion: string, channel: FirmwareChannel, currentVersion?: unknown): Promise<LocalFirmware> {
-  const row = await db.get<Row>("SELECT * FROM firmware_packages WHERE hardware_version=? AND release_channel=? AND status='active' ORDER BY created_at DESC,id DESC LIMIT 1", [hardwareVersion, channel]);
+  // Insertion time is not a version order: a backported build uploaded later
+  // would otherwise become "latest" and offer a downgrade.
+  const rows = await db.all<Row>("SELECT * FROM firmware_packages WHERE hardware_version=? AND release_channel=? AND status='active'", [hardwareVersion, channel]);
+  const row = pickLatestFirmware(rows.map((candidate) => ({ ...candidate, version: String(candidate.version), created_at: String(candidate.created_at ?? '') })));
   if (!row) throw new HttpError(404, 'FIRMWARE_NOT_FOUND', 'No local firmware is available for this hardware and channel. Upload one or import it from the configured official source.');
   return mapLocalFirmware(row, currentVersion);
 }
@@ -132,6 +146,34 @@ async function readLocalFirmware(config: ServerConfig, firmware: LocalFirmware):
   const checksum = createHash('sha256').update(content).digest('hex');
   if (checksum !== firmware.checksum.replace(/^sha256:/i, '').toLowerCase()) throw new HttpError(503, 'FIRMWARE_OBJECT_CHECKSUM_MISMATCH', 'Local firmware checksum no longer matches its catalog metadata');
   return content;
+}
+
+async function readBinaryBody(request: FastifyRequest, maximumBytes: number): Promise<Uint8Array> {
+  const body = request.body as AsyncIterable<Uint8Array> | Buffer | undefined;
+  if (!body) throw new HttpError(400, 'FIRMWARE_BINARY_REQUIRED', 'Send the OTA image as application/octet-stream');
+  if (Buffer.isBuffer(body)) {
+    if (body.byteLength > maximumBytes) throw new HttpError(413, 'FIRMWARE_TOO_LARGE', 'Firmware images cannot exceed 32 MiB');
+    return new Uint8Array(body);
+  }
+  if (typeof body[Symbol.asyncIterator] !== 'function') throw new HttpError(400, 'FIRMWARE_BINARY_REQUIRED', 'Send the OTA image as application/octet-stream');
+  const chunks: Uint8Array[] = []; let total = 0;
+  for await (const chunk of body) {
+    total += chunk.byteLength;
+    if (total > maximumBytes) throw new HttpError(413, 'FIRMWARE_TOO_LARGE', 'Firmware images cannot exceed 32 MiB');
+    chunks.push(chunk);
+  }
+  if (total === 0) throw new HttpError(400, 'FIRMWARE_EMPTY', 'The OTA image is empty');
+  return Buffer.concat(chunks);
+}
+
+async function inspectFirmwareImageBody(request: FastifyRequest) {
+  const image = await readBinaryBody(request, maximumFirmwareImageBytes);
+  try { return await inspectFirmwarePackage(image); }
+  catch (error) {
+    const copy = firmwarePackageProblemMessage(error);
+    if (copy) throw new HttpError(400, 'INVALID_FIRMWARE_IMAGE', copy);
+    throw error;
+  }
 }
 
 async function storeFirmwareStream(config: ServerConfig, objectId: string, stream: AsyncIterable<Uint8Array>): Promise<{ objectPath: string; packageSize: number; checksum: string }> {
@@ -1460,28 +1502,39 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
     const rows = await db.all<Row>('SELECT * FROM firmware_packages ORDER BY created_at DESC,id DESC LIMIT 200');
     return success(reply, rows.map((row) => mapLocalFirmware(row)));
   });
+  app.post('/api/v1/admin/firmware-packages/inspect', async (request, reply) => {
+    const context = await resolveAccess(request, true); requireSystemAdmin(context);
+    const image = await inspectFirmwareImageBody(request);
+    reply.header('cache-control', 'no-store');
+    return success(reply, {
+      version: image.version, payload_size: image.payloadSize, crc16: image.crc16,
+      crc16_hex: `0x${image.crc16.toString(16).toUpperCase().padStart(4, '0')}`,
+      image_size: image.imageSize, sha256: createHash('sha256').update(image.payload).digest('hex'),
+    });
+  });
   app.post('/api/v1/admin/firmware-packages/upload', async (request, reply) => {
     const context = await resolveAccess(request, true); requireSystemAdmin(context); const query = request.query as Row;
-    const version = requiredString(query, 'version', 16); const hardwareVersion = requiredString(query, 'hardware_version', 64); const releaseNotes = optionalString(query, 'release_notes', 2_000) ?? '';
+    const hardwareVersion = requiredString(query, 'hardware_version', 64); const releaseNotes = optionalString(query, 'release_notes', 2_000) ?? '';
     const channel = String(query.channel ?? 'production'); if (channel !== 'production' && channel !== 'developer') throw new HttpError(400, 'INVALID_FIRMWARE_CHANNEL', 'channel must be production or developer');
-    const crc16 = Number(query.crc16); const maxBleChunk = Number(query.max_ble_chunk ?? 0);
-    if (!Number.isSafeInteger(crc16) || crc16 < 0 || crc16 > 65_535) throw new HttpError(400, 'INVALID_FIRMWARE_CRC16', 'crc16 must be an integer between 0 and 65535');
+    const maxBleChunk = Number(query.max_ble_chunk ?? 0);
     if (!Number.isSafeInteger(maxBleChunk) || maxBleChunk < 0 || maxBleChunk > 1_480) throw new HttpError(400, 'INVALID_BLE_CHUNK_SIZE', 'max_ble_chunk must be an integer between 0 and 1480');
+    const image = await inspectFirmwareImageBody(request);
+    const version = image.version; const crc16 = image.crc16;
     const duplicate = await db.get<Row>('SELECT id FROM firmware_packages WHERE hardware_version=? AND release_channel=? AND version=?', [hardwareVersion, channel, version]);
     if (duplicate) throw new HttpError(409, 'FIRMWARE_VERSION_EXISTS', 'This hardware, channel, and version already exists in the local repository.');
-    const body = request.body as AsyncIterable<Uint8Array> | undefined;
-    if (!body || typeof body[Symbol.asyncIterator] !== 'function') throw new HttpError(400, 'FIRMWARE_BINARY_REQUIRED', 'Send the firmware as application/octet-stream');
-    const firmwareId = id('firmware'); const stored = await storeFirmwareStream(config, firmwareId, body); const timestamp = now();
+    const firmwareId = id('firmware'); const stored = await storeFirmwareStream(config, firmwareId, (async function* () { yield image.payload; })()); const timestamp = now();
     try { await db.run('INSERT INTO firmware_packages(id,version,hardware_version,release_channel,source,release_notes,package_size,checksum,crc16,max_ble_chunk,object_path,status,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,\'active\',?,?,?)', [firmwareId, version, hardwareVersion, channel, 'uploaded', releaseNotes, stored.packageSize, stored.checksum, crc16, maxBleChunk, stored.objectPath, context.actorId, timestamp, timestamp]); }
     catch (error) { await rm(resolve(config.firmwareDir, stored.objectPath), { force: true }).catch(() => undefined); throw error; }
-    const row = await db.get<Row>('SELECT * FROM firmware_packages WHERE id=?', [firmwareId]); await audit(request, context, 'firmware.uploaded', 'firmware_package', firmwareId, undefined, `Uploaded ${hardwareVersion} ${channel} ${version}`);
-    return success(reply, mapLocalFirmware(row!), 201);
+    const row = await db.get<Row>('SELECT * FROM firmware_packages WHERE id=?', [firmwareId]); await audit(request, context, 'firmware.uploaded', 'firmware_package', firmwareId, undefined, `Uploaded ${hardwareVersion} ${channel} ${version} from a ${image.imageSize}-byte OTA image`);
+    return success(reply, { ...mapLocalFirmware(row!), image: { version: image.version, payload_size: image.payloadSize, crc16: image.crc16, image_size: image.imageSize } }, 201);
   });
   app.post('/api/v1/admin/firmware-packages/import-official', async (request, reply) => {
     const context = await resolveAccess(request, true); requireSystemAdmin(context); const body = bodyOf(request); const hardwareVersion = requiredString(body, 'hardware_version', 64);
     const channel = String(body.channel ?? 'production'); if (channel !== 'production' && channel !== 'developer') throw new HttpError(400, 'INVALID_FIRMWARE_CHANNEL', 'channel must be production or developer');
     const official = await officialFirmware(config, { hardware_version: hardwareVersion }, channel); const existing = await db.get<Row>('SELECT * FROM firmware_packages WHERE hardware_version=? AND release_channel=? AND version=?', [hardwareVersion, channel, official.version]);
-    if (existing) return success(reply, { firmware: mapLocalFirmware(existing), imported: false, source_url: config.officialFirmwareSourceUrl });
+    // Reuse the local copy, but say so: an import that changes nothing must not
+    // read like a successful download.
+    if (existing) { await audit(request, context, 'firmware.official_already_present', 'firmware_package', String(existing.id), undefined, `Official ${official.version} already exists from ${String(existing.source)}`); return success(reply, { firmware: mapLocalFirmware(existing), imported: false, existing_source: String(existing.source), source_url: config.officialFirmwareSourceUrl }); }
     const content = await downloadOfficialFirmware(config, official); const firmwareId = id('firmware'); const stored = await storeFirmwareStream(config, firmwareId, (async function* () { yield content; })()); const timestamp = now();
     try { await db.run('INSERT INTO firmware_packages(id,version,hardware_version,release_channel,source,release_notes,package_size,checksum,crc16,max_ble_chunk,object_path,status,published_at,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,\'active\',?,?,?,?)', [firmwareId, official.version, hardwareVersion, channel, 'official', official.release_notes ?? '', stored.packageSize, stored.checksum, official.crc16, official.max_ble_chunk, stored.objectPath, official.published_at, context.actorId, timestamp, timestamp]); }
     catch (error) { await rm(resolve(config.firmwareDir, stored.objectPath), { force: true }).catch(() => undefined); throw error; }
@@ -1497,14 +1550,25 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
     const context = await resolveAccess(request); requireScope(context, 'devices:read'); const deviceId = String((request.params as Row).id); const device = await requireDevice(context, deviceId);
     const channel = String((request.query as Row).channel ?? 'production'); if (channel !== 'production' && channel !== 'developer') throw new HttpError(400, 'INVALID_FIRMWARE_CHANNEL', 'channel must be production or developer');
     const hardwareVersion = String(device.hardware_version ?? '').trim(); if (!hardwareVersion) throw new HttpError(409, 'DEVICE_HARDWARE_VERSION_UNKNOWN', 'Refresh the online device status before checking firmware.');
-    const firmware = await latestLocalFirmware(db, hardwareVersion, channel, device.firmware_version);
+    let firmware = await latestLocalFirmware(db, hardwareVersion, channel, device.firmware_version);
+    // Uploaded packages carry no notes. The release server publishes them for its
+    // own latest build, so adopt them once and keep them in the local catalog.
+    if (!firmware.release_notes) {
+      try {
+        const official = await officialFirmware(config, { hardware_version: hardwareVersion }, channel);
+        if (official.version === firmware.version && official.release_notes) {
+          await db.run('UPDATE firmware_packages SET release_notes=?,updated_at=? WHERE id=?', [official.release_notes, now(), firmware.id]);
+          firmware = { ...firmware, release_notes: official.release_notes };
+        }
+      } catch { /* the release server is optional: keep the local package as-is */ }
+    }
     reply.header('cache-control', 'private, max-age=30'); return success(reply, { device: mapDevice(device), firmware, repository: 'local' });
   });
   app.get('/api/v1/devices/:id/firmware/package', async (request, reply) => {
     const context = await resolveAccess(request); requireSystemAdmin(context); const deviceId = String((request.params as Row).id); const device = await requireDevice(context, deviceId);
     const channel = String((request.query as Row).channel ?? 'production'); if (channel !== 'production' && channel !== 'developer') throw new HttpError(400, 'INVALID_FIRMWARE_CHANNEL', 'channel must be production or developer');
     const hardwareVersion = String(device.hardware_version ?? '').trim(); if (!hardwareVersion) throw new HttpError(409, 'DEVICE_HARDWARE_VERSION_UNKNOWN', 'Refresh the online device status before checking firmware.');
-    const firmware = await latestLocalFirmware(db, hardwareVersion, channel, device.firmware_version); const content = await readLocalFirmware(config, firmware);
+    const requestedFirmwareId = optionalString(request.query as Row, 'firmware_id', 80); const firmware = requestedFirmwareId ? await localFirmwareById(db, requestedFirmwareId, hardwareVersion, channel, device.firmware_version) : await latestLocalFirmware(db, hardwareVersion, channel, device.firmware_version); const content = await readLocalFirmware(config, firmware);
     reply.header('cache-control', 'private, no-store'); reply.header('content-type', 'application/octet-stream'); reply.header('content-disposition', 'attachment; filename="voicecan-firmware.bin"');
     reply.header('x-voicecan-firmware-version', firmware.version); reply.header('x-voicecan-firmware-size', String(firmware.package_size)); reply.header('x-voicecan-firmware-crc16', String(firmware.crc16)); reply.header('x-voicecan-firmware-max-ble-chunk', String(firmware.max_ble_chunk)); reply.header('x-voicecan-firmware-channel', firmware.release_channel); reply.header('x-voicecan-firmware-sha256', firmware.checksum.replace(/^sha256:/i, ''));
     return reply.send(Buffer.from(content));
@@ -1514,7 +1578,7 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
     if (!device.online) throw new HttpError(409, 'DEVICE_OFFLINE', 'The device must be online for a server OTA update.');
     const channel = String(body.channel ?? 'production'); if (channel !== 'production' && channel !== 'developer') throw new HttpError(400, 'INVALID_FIRMWARE_CHANNEL', 'channel must be production or developer');
     const hardwareVersion = String(device.hardware_version ?? '').trim(); if (!hardwareVersion) throw new HttpError(409, 'DEVICE_HARDWARE_VERSION_UNKNOWN', 'Refresh the online device status before checking firmware.');
-    const force = body.force === true; const firmware = await latestLocalFirmware(db, hardwareVersion, channel, device.firmware_version); if (firmware.up_to_date && !force) throw new HttpError(409, 'FIRMWARE_ALREADY_CURRENT', 'The device already has the latest firmware in this channel.');
+    const requestedFirmwareId = optionalString(body, 'firmware_id', 80); const force = body.force === true; const firmware = requestedFirmwareId ? await localFirmwareById(db, requestedFirmwareId, hardwareVersion, channel, device.firmware_version) : await latestLocalFirmware(db, hardwareVersion, channel, device.firmware_version); if (firmware.up_to_date && !force) throw new HttpError(409, 'FIRMWARE_ALREADY_CURRENT', 'The device already has the latest firmware in this channel.');
     const content = await readLocalFirmware(config, firmware);
     let prepared;
     try { prepared = await prepareFirmwarePackage({ version: firmware.version, size: firmware.package_size, crc16: firmware.crc16, content, force }); }
@@ -1524,7 +1588,21 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
     try { await db.run('INSERT INTO commands(id,device_id,kind,status,idempotency_key,caller_scope,request_hash,payload_json,deadline_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)', [commandId, deviceId, kind, 'queued', idempotencyKey, callerScope, requestHash, JSON.stringify(payload), plus(20 * 60_000), timestamp, timestamp]); }
     catch (error) { const existing = await db.get<Row>('SELECT * FROM commands WHERE caller_scope=? AND kind=? AND idempotency_key=?', [callerScope, kind, idempotencyKey]); if (!existing) throw error; if (existing.request_hash !== requestHash) throw new HttpError(409, 'IDEMPOTENCY_CONFLICT', 'Idempotency key was used for a different OTA request'); return success(reply, mapPublicCommand(existing)); }
     const dispatched = await gateway.dispatchOta(deviceId, commandId, prepared); const command = await db.get<Row>('SELECT * FROM commands WHERE id=?', [commandId]); await audit(request, context, 'device.ota_requested', 'command', commandId, String(device.group_id), reason);
-    return success(reply, { ...mapPublicCommand(command!), transport: dispatched ? 'ws' : 'unavailable', firmware }, 202);
+    // A refused dispatch left a failed command behind: answering 202 would tell
+    // the operator that a transfer started when nothing was sent.
+    if (!dispatched) {
+      const errorCode = command?.error_code ? String(command.error_code) : 'DEVICE_OTA_UNAVAILABLE';
+      throw new HttpError(409, errorCode, 'The device did not accept the firmware transfer. Wait until it is idle and try again.');
+    }
+    return success(reply, { ...mapPublicCommand(command!), transport: 'ws', firmware }, 202);
+  });
+  app.get('/api/v1/devices/:id/firmware/ota-progress', async (request, reply) => {
+    const context = await resolveAccess(request); requireSystemAdmin(context); const deviceId = String((request.params as Row).id); await requireDevice(context, deviceId);
+    const progress = gateway.otaProgress(deviceId);
+    reply.header('cache-control', 'no-store');
+    if (!progress) return success(reply, { active: false, command_id: null, version: null, total_bytes: 0, transferred_bytes: 0, percent: 0, started_at: null, accepted: false });
+    const percent = progress.total_bytes > 0 ? Math.min(100, Math.floor(progress.transferred_bytes / progress.total_bytes * 100)) : 0;
+    return success(reply, { active: true, ...progress, percent });
   });
   app.post('/api/v1/devices/:id/ble-maintenance-session', async (request, reply) => {
     const context = await resolveAccess(request, true); const deviceId = String((request.params as Row).id); const device = await requireDevice(context, deviceId); requireGroupAdmin(context, String(device.group_id));

@@ -24,7 +24,7 @@ const browserBluetoothRetry = 'On some computers, such as Macs, you may need to 
 
 export function connectionAdvice(code: string): string {
   if (code === 'WIFI_SETTINGS_REJECTED_NETWORK_CONNECTED') return 'The new Wi-Fi settings were rejected, but a fresh device reading confirms an existing connection. Use the current Wi-Fi to finish setup, or change the network in advanced options.';
-  if (code === 'WIFI_CONFIGURATION_REJECTED') return 'The device runtime reported that Wi-Fi settings were rejected. A connection was not confirmed. This error does not identify a wrong password or an incompatible mixed-security network.';
+  if (code === 'WIFI_CONFIGURATION_REJECTED') return 'The device could not join the target Wi-Fi network. Check the network details and try again.';
   if (code === 'SERVER_ONLINE_TIMEOUT') return 'The device confirmed Wi-Fi connected, but this server received no device connection within 60 seconds. Keep the computer and service running. Check that the device can reach the server address, and check firewall or guest-network isolation. If it still does not connect, long-press the device button for 8 seconds to restart it.';
   if (['DEVICE_WIFI_NOT_CONNECTED', 'NETWORK_AVAILABLE_TIMEOUT'].includes(code)) return 'The latest device reading did not confirm a Wi-Fi connection. Check whether Wi-Fi is enabled and the network is reachable. If settings were just changed, check the network name, security and password.';
   if (code === 'RECOVERY_BACKUP_FAILED') return 'Recovery backup failed. Check server disk space and recovery key files. No device credential was sent.';

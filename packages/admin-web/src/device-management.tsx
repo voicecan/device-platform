@@ -5,7 +5,7 @@ import { advanceConnection, connectionAdvice, connectionErrorCode, stageLabels, 
 import { connectDeviceNetwork, type WifiSettings } from './connect-device-network.js';
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { connectBoundDevice, type BluetoothDeviceHandle, type BoundDeviceMaintenance, type DeviceControl } from '@voicecan/device-connect-web';
-import { api, apiBinary, apiBinaryUpload, errorMessage } from './api.js';
+import { api, apiBinary, errorMessage } from './api.js';
 import { randomUuidV4 } from './random.js';
 import { recordingModeControl, recordingPrimaryControl, recordingResultMessage, recordingSegmentDurationSupported, recordingSegmentLabel, recordingSegmentOptions, waitForRecordingCommand, type RecordingControlCommand } from './recording-control.js';
 import { DEFAULT_AUTO_SHUTDOWN_INTERVAL, DEFAULT_RECORDING_SEGMENT_MINUTES, isAutoShutdownInterval, readDeviceControlPreferences, saveDeviceControlPreferences } from './device-control-preferences.js';
@@ -15,6 +15,8 @@ import { devicePageUrl, type DevicePage } from './navigation.js';
 import { deviceConnectionState, recordingSyncCounts } from './device-connection-state.js';
 import { DeviceWifiDialog } from './device-wifi-dialog.js';
 import { RecordingStorageNotice, useRecordingStorageCheck } from './setup-preflight.js';
+import { bleChunkLadder, firmwareActionFor, firmwareErrorCopy, firmwareInstallBlocker, firmwareRefusalCopy, nextTransferSample, releaseNotesForLocale, transferPercent, usbBlocksFirmwareInstall, type TransferSample } from './firmware-transfer.js';
+import { TransferRing } from './firmware-transfer-ring.js';
 import { Button, DataTable, Field, Icon, Select, Toast, collectionOf, formatLocalDateTime, type Translate } from './ui.js';
 
 type DeviceRow = Record<string, unknown>;
@@ -36,6 +38,30 @@ type DeviceStatusSnapshot = {
   usb_state: number | null; wifi_state: number | null; wifi_mode: number | null; relay_state: number | null; privacy_mode: boolean | null; earphone_recording: boolean | null;
   storage_total_kb: number | null; storage_free_kb: number | null; recording_hours: number | null; battery_state: string | null; battery_percent: number | null; battery_temperature_c: number | null; battery_voltage_mv: number | null; work_time_seconds: number | null; accumulated_work_time_seconds: number | null; status_updated_at: string | null; storage_updated_at: string | null; battery_updated_at: string | null; updated_at: string;
 };
+type FirmwareStage = 'idle' | 'checking' | 'ready' | 'transferring' | 'verifying' | 'rebooting' | 'done' | 'failed';
+/** The firmware card offers the developer channel: that is where internal builds land. */
+const firmwareChannel = 'production' as const;
+/** Longest silence the server lane may sit in before the transfer counts as dead. */
+const serverOtaStallMs = 30_000;
+const bluetoothOtaTimeoutMs = 150_000;
+/**
+ * A transfer resumes from the offset the Device already stored, so an attempt
+ * that fails is retried for as long as the offset keeps moving. The reviewed
+ * core still aborts on the Device's Bluetooth heartbeat, which is why this is
+ * needed on the browser side as well as in the server lane.
+ */
+const transferResumeAttempts = 24;
+const transferStalledAttempts = 2;
+
+function withTimeout<T>(work: Promise<T>, milliseconds: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = globalThis.setTimeout(() => reject(new Error(message)), milliseconds);
+    work.then((value) => { globalThis.clearTimeout(timer); resolve(value); },
+      (error: unknown) => { globalThis.clearTimeout(timer); reject(error); });
+  });
+}
+type OtaProgress = { active: boolean; command_id: string | null; version: string | null; total_bytes: number; transferred_bytes: number; percent: number; started_at: string | null; accepted?: boolean; phase?: 'waiting' | 'streaming' | 'verifying'; rate_bytes_per_second?: number; link?: 'wifi' | 'pan' | 'unknown' };
+
 type DeviceStatusWorkspace = { device: DeviceRow; status: DeviceStatusSnapshot | null; auto_shutdown: { interval: string; updated_at: string | null } | null; refresh_available: boolean; polling_interval_seconds: number };
 type BleSessionGrant = { device_id: string; serial_number: string; device_token: string; ble_service_uuid: string };
 type FirmwareWorkspace = { device: DeviceRow; firmware: { id: string | number; version: string; hw_version: string; release_channel: 'production' | 'developer'; source: 'uploaded' | 'official'; release_notes: string; package_size: number; checksum: string; crc16: number; max_ble_chunk: number; is_required: boolean; published_at: string | null; up_to_date: boolean } };
@@ -54,10 +80,6 @@ function formatBytes(value: number): string {
 
 function formatSpeed(value: number | null | undefined): string {
   return value === null || value === undefined || !Number.isFinite(value) || value <= 0 ? '—' : `${formatBytes(value)}/s`;
-}
-
-function releaseNoteLines(notes: string): string[] {
-  return notes.trim().split(/(?:\r?\n)+|\s+(?=\d+[.)]\s+)/).map((line) => line.trim()).filter(Boolean);
 }
 
 function percentage(value: number | null | undefined): number | null {
@@ -125,15 +147,19 @@ export function DeviceManagement({ deviceId, page, onSelectPage, t, canEdit, can
   const speedSample = useRef<{ at: number; bytes: number } | undefined>(undefined);
   const progressCounts = useRef<string | undefined>(undefined);
   const [transferSpeed, setTransferSpeed] = useState<number | null>(null);
-  const [firmwareChannel, setFirmwareChannel] = useState<'production' | 'developer'>('production');
   const [firmware, setFirmware] = useState<FirmwareWorkspace>();
+  const [firmwareStage, setFirmwareStage] = useState<FirmwareStage>('idle');
+  const [firmwareError, setFirmwareError] = useState('');
+  const firmwareRetry = useRef<'check' | 'upgrade'>('check');
   const [otaProgress, setOtaProgress] = useState<number | null>(null);
-  const [uploadFile, setUploadFile] = useState<File>();
-  const firmwarePicker = useRef<HTMLInputElement>(null);
-  const [uploadVersion, setUploadVersion] = useState('');
-  const [uploadCrc16, setUploadCrc16] = useState('');
-  const [uploadMaxBleChunk, setUploadMaxBleChunk] = useState('0');
-  const [uploadNotes, setUploadNotes] = useState('');
+  const [otaSpeed, setOtaSpeed] = useState(0);
+  // A Bluetooth install owns the single pending exchange: a status refresh in
+  // the middle of it arrives as a non-OTA frame and aborts the transfer.
+  const firmwareTransferActive = useRef(false);
+  /** Highest percent seen in the current install, used to decide whether a retry helped. */
+  const otaProgressRef = useRef(0);
+  const [otaTransport, setOtaTransport] = useState<'ws' | 'ble' | null>(null);
+  const [otaLink, setOtaLink] = useState<'wifi' | 'pan' | 'unknown' | null>(null);
   useEffect(() => () => { recordingControlAbort.current?.abort(); }, [deviceId]);
   useEffect(() => {
     if (page !== 'recordings') setDeleteFileTarget(null);
@@ -145,7 +171,7 @@ export function DeviceManagement({ deviceId, page, onSelectPage, t, canEdit, can
     if (!deviceId) return;
     let stopped = false; let inFlight = false;
     const timer = globalThis.setInterval(() => {
-      if (inFlight || busyRef.current || globalThis.document?.visibilityState === 'hidden') return;
+      if (inFlight || busyRef.current || firmwareTransferActive.current || globalThis.document?.visibilityState === 'hidden') return;
       inFlight = true;
       void (async () => {
         try {
@@ -341,14 +367,14 @@ export function DeviceManagement({ deviceId, page, onSelectPage, t, canEdit, can
   const beginEdit = (): void => { setDisplayName(String(current?.display_name ?? '')); setEditing(true); };
   const saveName = (): void => { void run('rename', () => api(`/devices/${encodeURIComponent(deviceId)}`, { method: 'PATCH', body: JSON.stringify({ display_name: displayName.trim() || null, reason: 'Administrator updated device display name' }) }), 'Device name updated.').then(() => setEditing(false)); };
 
-  const run = async (key: string, operation: () => Promise<unknown>, success: string): Promise<void> => {
+  const run = async <T,>(key: string, operation: () => Promise<T>, success: string): Promise<T | undefined> => {
     if (busyRef.current && busyRef.current !== 'loading') return;
     busyRef.current = key;
     setBusy(key); setError(''); setNotice('');
     const connectionOperation = ['ble-connect', 'wifi-configure'].includes(key);
     if (connectionOperation) { setConnectionEvents([]); setDiagnosticNotice(''); }
-    try { await operation(); if (connectionOperation) setConnectionEvents((events) => events.map((event) => event.state === 'running' ? { ...event, state: 'done' } : event)); if (deviceId !== selectedDevice.current) return; setNotice(success); await load(deviceId, true); onDevicesRefresh(); }
-    catch (cause) { if (deviceId !== selectedDevice.current || (key.startsWith('control:recording') && recordingControlAbort.current?.signal.aborted)) return; if (connectionOperation) { const code = connectionErrorCode(cause); setConnectionEvents((events) => (events.length ? events : [{ stage: key === 'ble-connect' ? 'backup' : 'configure_wifi', at: Date.now(), state: 'running' } as ConnectionEvent]).map((event) => event.state === 'running' ? { ...event, state: 'failed', code } : event)); setError(''); } else setError(errorMessage(cause)); }
+    try { const value = await operation(); if (connectionOperation) setConnectionEvents((events) => events.map((event) => event.state === 'running' ? { ...event, state: 'done' } : event)); if (deviceId !== selectedDevice.current) return value; setNotice(success); await load(deviceId, true); onDevicesRefresh(); return value; }
+    catch (cause) { if (deviceId !== selectedDevice.current || (key.startsWith('control:recording') && recordingControlAbort.current?.signal.aborted)) return undefined; if (connectionOperation) { const code = connectionErrorCode(cause); setConnectionEvents((events) => (events.length ? events : [{ stage: key === 'ble-connect' ? 'backup' : 'configure_wifi', at: Date.now(), state: 'running' } as ConnectionEvent]).map((event) => event.state === 'running' ? { ...event, state: 'failed', code } : event)); setError(''); } else setError(errorMessage(cause)); return undefined; }
     finally { if (deviceId === selectedDevice.current) { busyRef.current = ''; setBusy(''); } }
   };
 
@@ -479,7 +505,7 @@ export function DeviceManagement({ deviceId, page, onSelectPage, t, canEdit, can
     }
   };
 
-  const runControl = async (control: DeviceControl, success: string): Promise<void> => run(`control:${control.kind}`, async () => {
+  const runControl = async (control: DeviceControl, success: string): Promise<void> => { await run(`control:${control.kind}`, async () => {
     const targetDeviceId = deviceId;
     const recording = control.kind === 'recording' || control.kind === 'recording_mode';
     const controller = new AbortController();
@@ -526,6 +552,7 @@ export function DeviceManagement({ deviceId, page, onSelectPage, t, canEdit, can
       throw cause;
     }
   }, success);
+  };
   const configureWifiOperation = async (wifi: WifiSettings): Promise<void> => {
     const session = bleSession.current; if (!session) throw new Error('Connect with BLE before using nearby maintenance.');
     connectionStep('prepare_network');
@@ -564,7 +591,7 @@ export function DeviceManagement({ deviceId, page, onSelectPage, t, canEdit, can
     }, 'The server confirmed this device online. You can now sync recordings.');
   };
   const refreshDeviceStatus = async (): Promise<void> => {
-    if (busy) return;
+    if (busy || firmwareTransferActive.current) return;
     if (!canEdit) { await load(); return; }
     setBusy('status-refresh'); setError('');
     try {
@@ -582,34 +609,165 @@ export function DeviceManagement({ deviceId, page, onSelectPage, t, canEdit, can
       setError(errorMessage(cause));
     } finally { setBusy(''); }
   };
-  const checkFirmware = (): Promise<void> => run('firmware-check', async () => { const result = await api<FirmwareWorkspace>(`/devices/${encodeURIComponent(deviceId)}/firmware/latest?channel=${firmwareChannel}`); setFirmware(result); return result; }, 'Firmware information refreshed.');
-  const importOfficialFirmware = (): Promise<void> => run('firmware-import', async () => {
-    const hardwareVersion = String(current?.hardware_version ?? ''); if (!hardwareVersion) throw new Error('DEVICE_HARDWARE_VERSION_UNKNOWN');
-    await api('/admin/firmware-packages/import-official', { method: 'POST', body: JSON.stringify({ hardware_version: hardwareVersion, channel: firmwareChannel }) });
-    const result = await api<FirmwareWorkspace>(`/devices/${encodeURIComponent(deviceId)}/firmware/latest?channel=${firmwareChannel}`); setFirmware(result); return result;
-  }, 'Official firmware was imported into the local repository.');
-  const uploadFirmware = (): Promise<void> => run('firmware-upload', async () => {
-    const hardwareVersion = String(current?.hardware_version ?? ''); if (!hardwareVersion || !uploadFile || !uploadVersion.trim()) throw new Error('FIRMWARE_UPLOAD_INCOMPLETE: Select a file and provide its version and CRC16.');
-    const crc16 = Number(uploadCrc16); const maxBleChunk = Number(uploadMaxBleChunk || 0); if (!Number.isSafeInteger(crc16) || crc16 < 0 || crc16 > 65_535) throw new Error('INVALID_FIRMWARE_CRC16: CRC16 must be between 0 and 65535.');
-    const query = new URLSearchParams({ hardware_version: hardwareVersion, channel: firmwareChannel, version: uploadVersion.trim(), crc16: String(crc16), max_ble_chunk: String(maxBleChunk), ...(uploadNotes.trim() ? { release_notes: uploadNotes.trim() } : {}) });
-    await apiBinaryUpload(`/admin/firmware-packages/upload?${query}`, uploadFile); setUploadFile(undefined);
-    const result = await api<FirmwareWorkspace>(`/devices/${encodeURIComponent(deviceId)}/firmware/latest?channel=${firmwareChannel}`); setFirmware(result); return result;
-  }, 'Firmware was uploaded to the local repository.');
-  const installFirmware = (): Promise<void> => {
-    const session = bleSession.current;
-    if (!session) return run('firmware-install', () => api(`/devices/${encodeURIComponent(deviceId)}/ota`, { method: 'POST', headers: { 'idempotency-key': randomUuidV4() }, body: JSON.stringify({ channel: firmwareChannel, force: firmware?.firmware.up_to_date === true, reason: 'Administrator approved official firmware OTA' }) }), 'Firmware update started. Keep the device online and powered.');
-    return run('firmware-install', async () => {
-      setOtaProgress(0);
-      try {
-        const response = await apiBinary(`/devices/${encodeURIComponent(deviceId)}/firmware/package?channel=${firmwareChannel}`);
-        const version = response.headers.get('x-voicecan-firmware-version') ?? ''; const size = Number(response.headers.get('x-voicecan-firmware-size')); const crc16 = Number(response.headers.get('x-voicecan-firmware-crc16')); const advertisedChunk = Number(response.headers.get('x-voicecan-firmware-max-ble-chunk'));
-        const content = new Uint8Array(await response.arrayBuffer());
-        if (!version || !Number.isSafeInteger(size) || size !== content.byteLength || !Number.isSafeInteger(crc16) || crc16 < 0 || crc16 > 65_535) throw new Error('FIRMWARE_PACKAGE_INVALID: Firmware package headers do not match the downloaded file.');
-        await session.installFirmware({ version, size, crc16, content, force: firmware?.firmware.up_to_date === true, maxChunkSize: advertisedChunk > 0 ? Math.min(180, advertisedChunk) : 180 }, setOtaProgress);
-        await session.close().catch(() => undefined); bleSession.current = undefined; setBleConnected(false);
-      } finally { setOtaProgress(null); }
-    }, 'Firmware was verified through BLE and the device is restarting.');
+  // One card drives the whole update: check the developer channel, then push the
+  // package over the server connection, or over Bluetooth when the device is not
+  // reachable that way. Progress lives in a ring, so the buttons stay put.
+  const checkForFirmware = async (): Promise<void> => {
+    firmwareRetry.current = 'check';
+    setFirmwareStage('checking'); setFirmwareError('');
+    try {
+      const result = await api<FirmwareWorkspace>(`/devices/${encodeURIComponent(deviceId)}/firmware/latest?channel=${firmwareChannel}`);
+      if (selectedDevice.current !== deviceId) return;
+      setFirmware(result); setFirmwareStage('ready');
+    } catch (cause) {
+      if (selectedDevice.current !== deviceId) return;
+      setFirmwareStage('failed'); setFirmwareError(errorMessage(cause));
+    }
   };
+  const watchOtaProgress = async (commandId: string, stallMs: number): Promise<string | null> => {
+    let sample: TransferSample | null = null;
+    let lastBytes = 0;
+    let lastAdvanceAt = Date.now();
+    for (let tick = 0; tick < 900; tick += 1) {
+      await new Promise((resolve) => globalThis.setTimeout(resolve, 700));
+      if (selectedDevice.current !== deviceId) return null;
+      const [progress, command] = await Promise.all([
+        api<OtaProgress>(`/devices/${encodeURIComponent(deviceId)}/firmware/ota-progress`).catch(() => undefined),
+        api<{ status: string; error_code?: string | null }>(`/commands/${encodeURIComponent(commandId)}`).catch(() => undefined),
+      ]);
+      if (selectedDevice.current !== deviceId) return null;
+      if (progress?.active) {
+        setFirmwareStage(progress.phase === 'verifying' ? 'verifying' : 'transferring');
+        setOtaLink(progress.link ?? null);
+        if (progress.transferred_bytes > lastBytes) { lastBytes = progress.transferred_bytes; lastAdvanceAt = Date.now(); }
+        setOtaProgress((previous) => { const next = transferPercent(progress.transferred_bytes, progress.total_bytes, previous); if (next !== null) otaProgressRef.current = Math.max(otaProgressRef.current, next); return next; });
+        sample = nextTransferSample(sample, progress.transferred_bytes, Date.now());
+        // Report the measured rate, but never above the rate the Server is
+        // actually pacing to: one large window would otherwise flash a
+        // multi-megabyte speed for a moment.
+        const paced = progress.rate_bytes_per_second ?? 0;
+        setOtaSpeed(paced > 0 ? Math.min(sample.speed || paced, paced) : sample.speed);
+      }
+      if (command?.status === 'failed') return command.error_code ?? 'DEVICE_OTA_REJECTED';
+      if (command?.status === 'succeeded') { setFirmwareStage('rebooting'); return null; }
+      // The lane may resume several times; only a long silence means it is dead.
+      if (Date.now() - lastAdvanceAt > stallMs) return 'TRANSFER_STALLED';
+    }
+    return null;
+  };
+  const upgradeThroughServer = async (): Promise<void> => {
+    const command = await api<{ id: string }>(`/devices/${encodeURIComponent(deviceId)}/ota`, {
+      method: 'POST', headers: { 'idempotency-key': randomUuidV4() },
+      body: JSON.stringify({ channel: firmwareChannel, force: firmware?.firmware.up_to_date === true, reason: 'Administrator approved firmware install' }),
+    });
+    const refusal = await watchOtaProgress(command.id, serverOtaStallMs);
+    if (refusal === 'TRANSFER_STALLED') throw new Error(t('The transfer timed out. Try again.'));
+    if (refusal) throw new Error(t(firmwareRefusalCopy(refusal)));
+  };
+  const upgradeThroughBluetooth = async (chunkSize: number): Promise<void> => {
+    if (!bleSession.current) {
+      bleManualDisconnect.current = false;
+      const options: BleConnectOptions = bleDevice.current
+        ? { device: bleDevice.current }
+        : { ...(bleIdentity.current.id ? { deviceId: bleIdentity.current.id } : {}), ...(bleIdentity.current.name ? { deviceName: bleIdentity.current.name } : {}) };
+      await establishBle({ ...options, allowPrompt: true });
+    }
+    const session = bleSession.current;
+    if (!session) throw new Error('BLE_SESSION_UNAVAILABLE: Connect to the device over Bluetooth first.');
+    let sample: TransferSample | null = null;
+    try {
+      const response = await apiBinary(`/devices/${encodeURIComponent(deviceId)}/firmware/package?channel=${firmwareChannel}`);
+      const version = response.headers.get('x-voicecan-firmware-version') ?? '';
+      const size = Number(response.headers.get('x-voicecan-firmware-size'));
+      const crc16 = Number(response.headers.get('x-voicecan-firmware-crc16'));
+      const advertisedChunk = Number(response.headers.get('x-voicecan-firmware-max-ble-chunk'));
+      const content = new Uint8Array(await response.arrayBuffer());
+      if (!version || !Number.isSafeInteger(size) || size !== content.byteLength || !Number.isSafeInteger(crc16) || crc16 < 0 || crc16 > 65_535) throw new Error('FIRMWARE_PACKAGE_INVALID: Firmware package headers do not match the downloaded file.');
+      // `max_ble_chunk` is the budget for one BLE write including the protocol
+      // frame, so the payload has to stay under it — the ladder decides.
+      const result = await withTimeout(session.installFirmware({ version, size, crc16, content, force: firmware?.firmware.up_to_date === true, maxChunkSize: Math.min(chunkSize, advertisedChunk > 0 ? advertisedChunk : chunkSize) }, (percent) => {
+        if (percent >= 100) setFirmwareStage('verifying');
+        setOtaProgress((previous) => { const next = previous === null ? percent : Math.max(previous, percent); otaProgressRef.current = Math.max(otaProgressRef.current, next); return next; });
+        sample = nextTransferSample(sample, Math.round(size * percent / 100), Date.now());
+        setOtaSpeed(sample.speed);
+      }), bluetoothOtaTimeoutMs, t('The transfer timed out. Try again.'));
+      setOtaProgress(100);
+      setFirmwareStage(result === 'already_current' ? 'done' : 'rebooting');
+      await session.close().catch(() => undefined); bleSession.current = undefined; setBleConnected(false);
+    } catch (cause) {
+      const message = errorMessage(cause);
+      // A device refusal arrives as a bare protocol code; say what to do instead.
+      if (/^DEVICE_OTA_/.test(message)) throw new Error(t(firmwareRefusalCopy(message.split(':')[0])));
+      throw cause;
+    }
+  };
+  // A Bluetooth exchange that failed mid-frame can stay pending on the
+  // transport; dropping the session makes the next attempt reconnect cleanly
+  // (and renegotiate MTU). The device keeps the partial file either way.
+  const dropBleSession = async (): Promise<void> => {
+    const session = bleSession.current;
+    if (!session) return;
+    bleSession.current = undefined;
+    setBleConnected(false); setBleInfo(undefined);
+    await session.close().catch(() => undefined);
+  };
+  const startFirmwareUpgrade = async (): Promise<void> => {
+    firmwareRetry.current = 'upgrade';
+    const blocker = firmwareInstallBlocker({ recording: isRecording || isPaused, transferring: Boolean(activeTransfer), udisk: usbBlocksFirmwareInstall(status?.usb_state) });
+    if (blocker) { setFirmwareStage('failed'); setFirmwareError(t(firmwareRefusalCopy(null, blocker))); return; }
+    const transport = wsConnected ? 'ws' : 'ble';
+    setFirmwareStage('transferring'); setFirmwareError(''); setOtaProgress(0); setOtaSpeed(0); otaProgressRef.current = 0;
+    setOtaTransport(transport);
+    firmwareTransferActive.current = true;
+    try {
+      // Bluetooth resumes from the offset the device already stored, so every
+      // attempt moves the transfer forward even when the link drops. Retry while
+      // the offset advances; give up only when an attempt made no progress.
+      // A too-large payload fails on the very first write, so an attempt that
+      // moved no bytes steps down the ladder instead of retrying the same size.
+      const chunkLadder = bleChunkLadder(firmware?.firmware.max_ble_chunk);
+      let chunkIndex = 0;
+      let attempt = 0; let stalled = 0; let best = otaProgressRef.current;
+      for (;;) {
+        try {
+          if (transport === 'ws') await upgradeThroughServer(); else await upgradeThroughBluetooth(chunkLadder[chunkIndex]!);
+          break;
+        } catch (cause) {
+          if (transport === 'ws' || selectedDevice.current !== deviceId) throw cause;
+          await dropBleSession();
+          attempt += 1;
+          const advanced = otaProgressRef.current > best;
+          best = Math.max(best, otaProgressRef.current);
+          if (!advanced && chunkIndex + 1 < chunkLadder.length) { chunkIndex += 1; stalled = 0; attempt -= 1; }
+          else stalled = advanced ? 0 : stalled + 1;
+          if (attempt >= transferResumeAttempts || stalled >= transferStalledAttempts) throw cause;
+          setFirmwareError('');
+          await new Promise((resolve) => globalThis.setTimeout(resolve, 400));
+        }
+      }
+      if (selectedDevice.current !== deviceId) return;
+      setFirmwareStage('done');
+      await load(deviceId, true);
+    } catch (cause) {
+      if (selectedDevice.current !== deviceId) return;
+      setFirmwareStage('failed'); setFirmwareError(errorMessage(cause));
+      if (transport === 'ble') await dropBleSession();
+    } finally {
+      firmwareTransferActive.current = false;
+      setOtaSpeed(0); setOtaTransport(null); setOtaLink(null);
+    }
+  };
+  const runFirmwareAction = (): Promise<void> => {
+    const next = firmwareActionFor({
+      stage: firmwareStage, retry: firmwareRetry.current,
+      updateAvailable: Boolean(firmware && !firmware.firmware.up_to_date),
+    });
+    return next === 'upgrade' ? startFirmwareUpgrade() : checkForFirmware();
+  };
+
+  // The page language decides which release-notes block is shown; a text that
+  // only exists in one language is labelled instead of hidden.
+  const releaseNotes = firmware ? releaseNotesForLocale(firmware.firmware.release_notes ?? '', locale === 'zh-CN' ? 'zh' : 'en') : null;
 
   const summary = workspace?.summary;
   const current = deviceStatus?.device;
@@ -650,7 +808,6 @@ export function DeviceManagement({ deviceId, page, onSelectPage, t, canEdit, can
   const batteryPercent = percentage(status?.battery_percent);
   const storageUsedPercent = status?.storage_total_kb && storageUsedKb !== null ? percentage(storageUsedKb / status.storage_total_kb * 100) : null;
   const storageBarWidth = storageUsedPercent !== null && storageUsedPercent > 0 ? Math.max(1.5, storageUsedPercent) : storageUsedPercent ?? 0;
-  const firmwareNotes = firmware && !firmware.firmware.up_to_date ? releaseNoteLines(firmware.firmware.release_notes) : [];
   const wifiConnected = connection.wifi === 'connected';
   const statusModel = bleInfo?.model ?? current?.model;
   const statusSn = bleInfo?.serialNumber ?? current?.sn;
@@ -840,31 +997,34 @@ export function DeviceManagement({ deviceId, page, onSelectPage, t, canEdit, can
       </div>
     </section> : null}
     {page === 'firmware' ? <>
-    <section className="device-status-card">
-      <header>
-        <h3>{t('Current firmware version')}{' '}{String(statusFirmware ?? '—')}</h3>
-        <div className="device-status-header-actions">
-          {bleConnected ? <span className="status-pill status-ready">{t('BLE connected')}</span> : null}
-          {canEdit ? <Button kind="secondary" disabled={Boolean(busy)} onClick={() => void toggleBle()}>{bleConnected ? t('Disconnect BLE') : t('Connect BLE')}</Button> : null}
-        </div>
-      </header>
-    </section>
-    <section className="firmware-card">
-      <div className="firmware-summary"><p className="eyebrow">{t('Firmware repository')}</p><h3>{firmware ? `${firmware.firmware.version} · ${t(firmware.firmware.release_channel === 'developer' ? 'Developer' : 'Production')}` : t('Check for firmware updates')}</h3>{firmwareNotes.length > 0 ? <div className="firmware-release-notes">{firmwareNotes.map((line, index) => <p key={`${index}-${line}`}>{line}</p>)}</div> : <p>{firmware ? (firmware.firmware.up_to_date ? t('This device is up to date in the selected channel.') : t('A newer firmware version is available in the local repository.')) : t('OTA uses a verified local copy. Upload custom firmware or explicitly import it from the configured official source.')}</p>}{firmware ? <small>{t(firmware.firmware.source === 'official' ? 'Official import' : 'Custom upload')} · {formatBytes(firmware.firmware.package_size)} · SHA-256 {firmware.firmware.checksum.replace(/^sha256:/, '').slice(0, 12)}… · {bleConnected ? t('Install through BLE') : t('Install through server')}</small> : null}{otaProgress !== null ? <div className="ota-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={otaProgress}><span style={{ width: `${otaProgress}%` }}/><small>{t('Transferring firmware… {percent}%', { percent: otaProgress })}</small></div> : null}</div>
-      <div className="firmware-actions"><Select ariaLabel={t('Release channel')} value={firmwareChannel} onChange={(value) => { setFirmwareChannel(value as 'production' | 'developer'); setFirmware(undefined); }} options={[{ value: 'production', label: t('Production'), description: t('Stable firmware intended for end users.') }, { value: 'developer', label: t('Developer'), description: t('Developer firmware for explicit testing and integration.') }]}/><Button kind="secondary" disabled={!current?.hardware_version || Boolean(busy)} title={!current?.hardware_version ? t('Connect through WebSocket or BLE first so the hardware version can be identified.') : undefined} onClick={() => void checkFirmware()}>{busy === 'firmware-check' ? t('Checking…') : t('Check local')}</Button>{canRelease ? <Button kind="secondary" disabled={!current?.hardware_version || Boolean(busy)} title={!current?.hardware_version ? t('Connect through WebSocket or BLE first so the hardware version can be identified.') : undefined} onClick={() => void importOfficialFirmware()}>{busy === 'firmware-import' ? t('Importing…') : t('Import official')}</Button> : null}{canRelease && firmware ? <Button disabled={!controlConnected || Boolean(busy)} onClick={() => { if (globalThis.confirm(t('Install firmware {version} from the {channel} channel now?', { version: firmware.firmware.version, channel: t(firmwareChannel === 'developer' ? 'Developer' : 'Production') }))) void installFirmware(); }}>{busy === 'firmware-install' ? (otaProgress === null ? t('Starting…') : `${otaProgress}%`) : firmware.firmware.up_to_date ? t('Reinstall') : t('Install update')}</Button> : null}</div>
-      {!current?.hardware_version ? <div className="firmware-requirement-note"><strong>{t('Hardware version is not available yet')}</strong><span>{t('Bring the device online through WebSocket, or connect it through BLE. Firmware actions will unlock after device information is refreshed.')}</span></div> : null}
-    </section>
-    {!canSync ? <section className="operation-card"><h3>{t('Firmware controls')}</h3><p>{t('Read-only access: device changes are disabled.')}</p><div className="form-actions">{['Import official', 'Upload custom firmware', 'Install update'].map((label) => <Button key={label} kind="secondary" disabled>{t(label)}</Button>)}</div></section> : null}
-    {canRelease ? <details className="firmware-repository-card"><summary>{t('Upload custom firmware')}</summary><div className="firmware-upload-grid"><div className="file-input-field">
-      <input ref={firmwarePicker} id="firmware-file" type="file" accept=".bin,application/octet-stream" hidden onChange={(event) => {
-        const file = event.currentTarget.files?.[0];
-        if (file) setUploadFile(file);
-        event.currentTarget.value = '';
-      }}/>
-      <Button type="button" kind="secondary" aria-describedby="firmware-file-selection" onClick={() => firmwarePicker.current?.click()}>{t('Choose firmware file')}</Button>
-      <small id="firmware-file-selection" role="status">{uploadFile ? `${uploadFile.name} · ${formatBytes(uploadFile.size)}` : t('No file selected')}</small>
-      <small>{t('The uploaded package is stored locally and verified again before every OTA transfer.')}</small>
-    </div><Field id="firmware-version" label={t('Firmware version')} value={uploadVersion} onChange={setUploadVersion} placeholder="v0.5.4-dev"/><Field id="firmware-crc16" label="CRC16" value={uploadCrc16} onChange={setUploadCrc16} placeholder="0–65535"/><Field id="firmware-max-chunk" label={t('Maximum BLE chunk')} value={uploadMaxBleChunk} onChange={setUploadMaxBleChunk} placeholder="0"/><Field id="firmware-notes" label={t('Release notes')} value={uploadNotes} onChange={setUploadNotes}/><div className="firmware-upload-action"><small>{t('Hardware {hardware} · {channel} channel', { hardware: String(current?.hardware_version ?? '—'), channel: t(firmwareChannel === 'developer' ? 'Developer' : 'Production') })}</small><Button disabled={!uploadFile || !uploadVersion.trim() || !uploadCrc16.trim() || Boolean(busy)} onClick={() => void uploadFirmware()}>{busy === 'firmware-upload' ? t('Uploading…') : t('Upload to local repository')}</Button></div></div></details> : null}
+    {canRelease ? <section className="firmware-panel">
+      <p className="firmware-current">{t('Current firmware version: {version}', { version: String(current?.firmware_version ?? '—') })}</p>
+      <div className="firmware-panel-actions"><Button disabled={firmwareStage === 'checking' || firmwareStage === 'transferring' || firmwareStage === 'verifying' || firmwareStage === 'rebooting'} onClick={() => void runFirmwareAction()}>{firmwareStage === 'checking' ? t('Checking…')
+        : firmwareStage === 'transferring' || firmwareStage === 'verifying' || firmwareStage === 'rebooting' ? t('Installing…')
+        : firmwareStage === 'failed' ? t('Try again')
+        : firmware && !firmware.firmware.up_to_date ? t('Install')
+        : t('Check for update')}</Button></div>
+      <TransferRing
+        percent={firmwareStage === 'done' || firmwareStage === 'rebooting' ? 100 : otaProgress ?? 0}
+        tone={firmwareStage === 'failed' ? 'failed' : firmwareStage === 'done' || firmwareStage === 'rebooting' ? 'done' : 'active'}
+        label={firmwareStage === 'failed' ? (firmwareError ? t(firmwareErrorCopy(firmwareError)) : t('Transfer failed')) : firmwareStage === 'verifying' ? t('Verifying…') : firmwareStage === 'rebooting' ? t('Rebooting…') : firmwareStage === 'done' ? t('Installed') : firmwareStage === 'transferring' ? (otaSpeed > 0 ? formatSpeed(otaSpeed) : `${otaProgress ?? 0}%`) : t('Idle')}
+        detail={firmwareStage === 'transferring' ? (otaTransport === 'ws'
+          ? `${t('over the server connection')}${otaLink === 'pan' ? ` · ${t('Bluetooth PAN')}` : otaLink === 'wifi' ? ` · ${t('Wi-Fi')}` : ''}`
+          : otaTransport === 'ble' ? t('over Bluetooth') : undefined) : undefined}
+      />
+      {firmware && firmwareStage !== 'idle' ? <div className="firmware-package-line" aria-live="polite">
+        <strong>{firmware.firmware.version}</strong>
+        <span>{formatBytes(firmware.firmware.package_size)}</span>
+        <span className="firmware-hash">SHA-256 {firmware.firmware.checksum.replace(/^sha256:/, '').slice(0, 16)}…</span>
+        {firmware.firmware.up_to_date ? <span className="firmware-package-note">{t('already installed')}</span> : null}
+      </div> : null}
+      <div className="firmware-notes-slot">
+        {firmware && firmwareStage !== 'idle' && releaseNotes && releaseNotes.lines.length > 0 ? <>
+          <p className="firmware-notes-title">{releaseNotes.translated ? t('Release notes') : t('Release notes ({language})', { language: t(releaseNotes.language === 'zh' ? 'Chinese' : 'English') })}</p>
+          <ul className="firmware-notes">{releaseNotes.lines.map((line, index) => <li key={`${index}-${line}`}>{line}</li>)}</ul>
+        </> : null}
+      </div>
+    </section> : !canSync ? <section className="firmware-panel"><h3>{t('Firmware controls')}</h3><p>{t('Read-only access: device changes are disabled.')}</p></section> : null}
     </> : null}
     {page === 'recordings' ? <>
     {storagePaused ? <RecordingStorageNotice blocked={storagePaused} t={t} detail="Free disk space to let the server retry queued uploads."/> : null}

@@ -87,7 +87,9 @@ export async function mountDeviceConnector(input: {
   element.locale = input.locale;
   element.compact = input.compact ?? false;
   const provisioned = (event: Event) => input.onProvisioned?.((event as CustomEvent<ProvisioningResult>).detail);
-  const failed = (event: Event) => input.onError?.((event as CustomEvent).detail);
+  // The element renders a failed attempt next to its Retry button; forwarding the
+  // same error to the host would print the sentence twice.
+  const failed = () => undefined;
   element.addEventListener('provisioned', provisioned);
   element.addEventListener('provisionerror', failed);
   input.mount.replaceChildren(element);

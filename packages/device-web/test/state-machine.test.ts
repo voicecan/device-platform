@@ -376,7 +376,8 @@ test('persistent service discovery disconnect reports an actionable error', asyn
       assert.equal(error.code, 'GATT_DISCONNECTED_DURING_SERVICE_DISCOVERY');
       assert.match(error.message, /^The Bluetooth connection ended while discovering the Voicecan service\./);
       assert.match(error.message, /awake and nearby/);
-      assert.doesNotMatch(error.message, /binding mode|Bluetooth settings/);
+      assert.doesNotMatch(error.message, /binding mode/);
+      assert.match(error.message, /Bluetooth settings first/);
       return true;
     });
     assert.equal(connects, 2);

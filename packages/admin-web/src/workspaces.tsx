@@ -291,7 +291,10 @@ function ProvisionWorkspace({ t, run, locale, onNavigateDevice, canExportBackup,
     const applyIntent = (intent: BindingIntent): void => {
       if (!active) return;
       setBindingIntent(intent); setBleServiceUuid(intent.ble_service_uuid); setGroupId(intent.group_id); setSerial(intent.expected_sn ?? '');
-      if (intent.status === 'completed' && intent.device_id) return;   // keep the dialog open for Continue
+      if (intent.status === 'completed' && intent.device_id) {
+        setDeviceStep(3);   // the dialog stays open for Continue, but every step is done
+        return;
+      }
       if (['pending', 'user_action', 'ble_selected', 'claimed', 'configured', 'failed', 'expired'].includes(intent.status)) schedule(false);
     };
     const loadIntent = async (): Promise<void> => {
@@ -357,7 +360,7 @@ function ProvisionWorkspace({ t, run, locale, onNavigateDevice, canExportBackup,
   const serverConnectionFailed = serverFailure === 'SERVER_ONLINE_TIMEOUT' || nativeServerFailure;
   const rebindIssue = bindingIntent?.status === 'expired' ? 'BINDING_EXPIRED'
     : serverConnectionFailed ? 'SERVER_ONLINE_TIMEOUT'
-    : bindingIntent ? addressIssue : null;
+    : bindingIntent ? (bindingIntent.status === 'completed' ? null : addressIssue) : null;
   const checkAgain = () => setSettingsAttempt((current) => current + 1);
   const startNewBinding = () => {
     const url = newBindingPathUrl(globalThis.location.href, appPath ? 'app' : 'web');
@@ -377,7 +380,7 @@ function ProvisionWorkspace({ t, run, locale, onNavigateDevice, canExportBackup,
       {bindingIntentId ? <p>{t('Switching methods starts a new binding. The current task stays in Task history.')}</p> : null}
     </div>
     <Stepper steps={appPath ? ['Prepare connection', 'Approve the phone', 'Configure in app', 'Wait for device online', 'Binding complete'] : ['Connect Bluetooth', 'Provision Wi-Fi', 'Wait for device online']} current={appPath ? currentStep : Math.min(currentStep, 3)} t={t}/>
-    {rebindIssue ? <BindingServerIssue t={t} issue={rebindIssue} onRebind={startNewBinding} activeNativeTask={nativeExecutor}/> : bindingCompleteDeviceId ? <section className="flow-stage"><div className="loading-panel" role="status"><span className="status-check" aria-hidden="true">✓</span><span>{t('The device is online. Click Continue for further operations.')}</span></div><div className="form-actions device-release-actions binding-complete-action"><Button onClick={() => onNavigateDevice(bindingCompleteDeviceId)}>{t('Continue')}</Button></div></section> : intentWaiting ? <section className="flow-stage"><div className="loading-panel" role="status"><span className="spinner"/><span>{t('The device configuration is complete. Waiting for the server to confirm it online. If it stays here, long-press the device button for 8 seconds to restart the device.')}</span></div></section> : !started && !(appPath && bindingIntentId) ? <BindingPreparation
+    {rebindIssue ? <BindingServerIssue t={t} issue={rebindIssue} onRebind={startNewBinding} activeNativeTask={nativeExecutor}/> : bindingCompleteDeviceId ? <section className="flow-stage"><div className="loading-panel" role="status"><span className="status-check" aria-hidden="true">✓</span><span>{t('The device is online. Click Continue for further operations.')}</span></div><div className="form-actions device-release-actions binding-complete-action"><Button kind="secondary" onClick={() => onNavigateDevice(bindingCompleteDeviceId)}>{t('Continue')}</Button></div></section> : intentWaiting ? <section className="flow-stage"><div className="loading-panel" role="status"><span className="spinner"/><span>{t('The device configuration is complete. Waiting for the server to confirm it online. If it stays here, long-press the device button for 8 seconds to restart the device.')}</span></div></section> : !started && !(appPath && bindingIntentId) ? <BindingPreparation
       onNavigateDevice={onNavigateDevice} t={t} appPath={appPath} localBluetooth={localBluetooth} locked={Boolean(bindingIntentId)}
       groupId={groupId} setGroupId={setGroupId} serial={serial} setSerial={setSerial}
       deviceWsUrl={deviceWsUrl} setDeviceWsUrl={setDeviceWsOverride} candidates={deviceWsCandidates}

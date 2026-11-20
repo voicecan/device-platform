@@ -96,6 +96,12 @@
 .recording-row-actions .button .icon { width: 14px; height: 14px; }
 .recording-row-actions > small { flex-basis: 100%; }
 .recording-action-note { color: var(--vc-muted); white-space: normal; font-size: 12px; line-height: 1.45; }
+/* Every sync state keeps the row height of the synced rows, whose action icons
+   define it; rows without actions only hold a short note. */
+.recording-workspace .recording-table .recording-actions-cell { height: 32px; }
+.recording-workspace .recording-table .recording-actions-cell > .recording-row-actions,
+.recording-workspace .recording-table .recording-actions-cell > .recording-action-note,
+.recording-workspace .recording-table .recording-actions-cell > .button { display: flex; min-height: 32px; align-items: center; }
 .recording-workspace .recording-row-selected td { background: var(--vc-surface-subtle); }
 .recording-empty { padding: 28px 14px; }
 .recording-empty > .icon { color: var(--vc-primary); }
