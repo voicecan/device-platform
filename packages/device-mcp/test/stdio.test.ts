@@ -14,3 +14,12 @@ test('stdio MCP rejects REST credentials instead of bypassing the Application ch
   assert.doesNotThrow(() => assertStdioCapabilityChannel({ channel: 'mcp_stdio' }));
   assert.throws(() => assertStdioCapabilityChannel({ channel: 'rest' }), /mcp_stdio_token/);
 });
+
+test('a list result travels in the text block, not in structuredContent', async () => {
+  // MCP clients validate that structuredContent is an object; the device list is
+  // an array, so putting it there made Claude Desktop report a tool error.
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8');
+  assert.match(source, /structuredContent: structured\(value\)/, 'only objects go into structuredContent');
+  assert.match(source, /function structured\(value: unknown\): Row \| undefined/, 'arrays are filtered out');
+});

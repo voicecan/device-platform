@@ -1,4 +1,6 @@
 import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { mapDevice } from './row-mappers.js';
+import { bodyOf, integer, optionalString, parseJsonArray, requiredString, stringArray } from './request-fields.js';
 import { createReadStream } from 'node:fs';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
@@ -47,31 +49,6 @@ export type OpenPlatformDependencies = {
 function id(prefix: string): string { return `${prefix}_${randomUUID()}`; }
 function now(): string { return new Date().toISOString(); }
 function plus(milliseconds: number): string { return new Date(Date.now() + milliseconds).toISOString(); }
-function bodyOf(request: FastifyRequest): Row {
-  if (!request.body || typeof request.body !== 'object' || Array.isArray(request.body)) throw new OpenPlatformError(400, 'INVALID_REQUEST', 'JSON object required');
-  return request.body as Row;
-}
-function requiredString(body: Row, key: string, maximum = 512): string {
-  const value = body[key];
-  if (typeof value !== 'string' || !value.trim() || value.length > maximum) throw new OpenPlatformError(400, 'INVALID_REQUEST', `${key} is required`);
-  return value.trim();
-}
-function optionalString(body: Row, key: string, maximum = 512): string | null {
-  const value = body[key];
-  if (value === undefined || value === null || value === '') return null;
-  if (typeof value !== 'string' || value.length > maximum) throw new OpenPlatformError(400, 'INVALID_REQUEST', `${key} is invalid`);
-  return value.trim();
-}
-function integer(body: Row, key: string, fallback: number, minimum: number, maximum: number): number {
-  const value = body[key] === undefined ? fallback : Number(body[key]);
-  if (!Number.isSafeInteger(value) || value < minimum || value > maximum) throw new OpenPlatformError(400, 'INVALID_REQUEST', `${key} must be between ${minimum} and ${maximum}`);
-  return value;
-}
-function stringArray(body: Row, key: string, maximum = 100): string[] {
-  const value = body[key];
-  if (!Array.isArray(value) || value.length > maximum || value.some((item) => typeof item !== 'string' || !item || item.length > 500)) throw new OpenPlatformError(400, 'INVALID_REQUEST', `${key} must be a string array`);
-  return [...new Set(value as string[])];
-}
 function numberArray(body: Row, key: string, maximum = 100): number[] {
   const value = body[key];
   if (!Array.isArray(value) || value.length > maximum || value.some((item) => !Number.isSafeInteger(item) || Number(item) < 0 || Number(item) > 2)) throw new OpenPlatformError(400, 'INVALID_REQUEST', `${key} must contain recording attributes 0, 1, or 2`);
@@ -80,10 +57,6 @@ function numberArray(body: Row, key: string, maximum = 100): number[] {
 function success<T>(reply: FastifyReply, data: T, status = 200): FastifyReply {
   return reply.code(status).send({ success: true, code: '', message: 'success', data, request_id: reply.request.id });
 }
-function parseJsonArray(value: unknown): string[] {
-  try { const parsed = JSON.parse(String(value)); return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : []; }
-  catch { return []; }
-}
 function mapApplication(row: Row): OpenPlatformApplication {
   return {
     id: String(row.id), group_id: String(row.group_id), name: String(row.name), description: row.description === null ? null : String(row.description),
@@ -91,9 +64,6 @@ function mapApplication(row: Row): OpenPlatformApplication {
     channels: parseJsonArray(row.channels_json) as OpenPlatformChannel[], owner_user_id: String(row.owner_user_id), version: Number(row.version),
     created_at: String(row.created_at), updated_at: String(row.updated_at),
   };
-}
-function mapDevice(row: Row): Device {
-  return { id: String(row.id), display_name: row.display_name === null || row.display_name === undefined ? null : String(row.display_name), manufacturer: String(row.manufacturer), sn: String(row.sn), model: row.model === null ? null : String(row.model), hardware_version: row.hardware_version === null || row.hardware_version === undefined ? null : String(row.hardware_version), firmware_version: row.firmware_version === null ? null : String(row.firmware_version), group_id: String(row.group_id), ownership_epoch: Number(row.ownership_epoch), online: Boolean(row.online), last_seen_at: row.last_seen_at === null ? null : String(row.last_seen_at), attention_muted_at: row.attention_muted_at === null || row.attention_muted_at === undefined ? null : String(row.attention_muted_at), created_at: String(row.created_at), updated_at: String(row.updated_at) };
 }
 function mapRecording(row: Row): RecordingFile {
   return mapPublicRecording(row);

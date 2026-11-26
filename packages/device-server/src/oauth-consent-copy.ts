@@ -51,7 +51,11 @@ export const consentCopy = {
     expired: 'Your session expired. Sign in and try again.',
     failed: 'Authorization could not be completed. Return to your client and try again.',
     scopeDenied: 'The selected application does not grant every requested permission.',
+    partial: 'The client asked for more permissions than this application grants. Only the permissions above are approved.',
     invalidRedirect: 'The server did not return a valid callback address. Return to your client and try again.',
+    noApplication: 'No application in your group grants these permissions to a remote MCP client yet. Create one in AI connections, then start the connection from your client again.',
+    requestedPermissions: 'Requested permissions',
+    createApplication: 'Create the connection in AI connections',
     back: 'Open Voicecan Admin',
   },
   'zh-CN': {
@@ -70,7 +74,11 @@ export const consentCopy = {
     expired: '登录会话已过期，请重新登录后重试。',
     failed: '授权未能完成，请返回客户端重试。',
     scopeDenied: '所选应用未授予全部请求的权限。',
+    partial: '客户端请求的权限多于该应用可授予的范围，仅批准上方列出的权限。',
     invalidRedirect: '服务器未返回有效的回调地址，请返回客户端重试。',
+    noApplication: '你所在的组还没有允许远程 MCP 客户端使用这些权限的应用。请先在「AI 连接」中创建，再从客户端重新发起连接。',
+    requestedPermissions: '请求的权限',
+    createApplication: '在 AI 连接中创建该应用',
     back: '打开 Voicecan 管理端',
   },
 } as const;

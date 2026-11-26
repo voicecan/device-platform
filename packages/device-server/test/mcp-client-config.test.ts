@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { clientConfiguration, mcpServerName, remoteClientConfiguration } from '../src/mcp-client-config.js';
+import { clientConfiguration, mcpServerName, remoteClientConfiguration, quickMcpClients } from '../src/mcp-client-config.js';
 
 test('MCP connection names distinguish addresses and access levels in one client', () => {
   const first = new URL('https://recorder-east.example/mcp');
@@ -58,4 +58,39 @@ test('Claude Code generates a CLI setup distinct from Claude Desktop and pins re
   const scopes = ['recordings:read', 'recordings:download_link:create'];
   const remote = remoteClientConfiguration('claude_code', 'https://device.example.com/mcp', scopes);
   assert.deepEqual(JSON.parse(remote.configuration).mcpServers.voicecan.oauth, { scopes: scopes.join(' ') });
+});
+
+test('every offered client produces a usable configuration', () => {
+  const entry = { command: '/path/node', args: ['runner.js', '--credential-ref', '/path/ref.token'] };
+  const scopes = ['recordings:read'];
+  for (const client of quickMcpClients) {
+    const local = clientConfiguration(client, entry);
+    assert.ok(local.configuration.length > 0, `${client} has a local configuration`);
+    if (client === 'deepseek_harness') continue; // local only: no OAuth support
+    const remote = remoteClientConfiguration(client, 'https://device.example.com/mcp', scopes);
+    assert.ok(remote.configuration.length > 0, `${client} has a remote configuration`);
+    assert.equal(remote.server_name, 'voicecan');
+  }
+});
+
+test('Hermes writes YAML entries and probes with `hermes mcp test`', () => {
+  const entry = { command: '/path with space/node', args: ['runner.js', '--credential-ref', '/path/ref.token'] };
+  const local = clientConfiguration('hermes', entry);
+  assert.match(local.configuration, /^mcp_servers:\n  voicecan_elio:\n    command: "\/path with space\/node"\n    args: \["runner\.js", "--credential-ref", "\/path\/ref\.token"\]\n$/);
+  assert.match(local.install_command ?? '', /^'hermes' 'mcp' 'add' 'voicecan_elio' '--command' '\/path with space\/node' '--args' 'runner\.js'/);
+  assert.match(local.verify_command ?? '', /^'hermes' 'mcp' 'test' 'voicecan_elio'$/);
+
+  const remote = remoteClientConfiguration('hermes', 'https://device.example.com/mcp', ['recordings:read'], 'voicecan_recordings');
+  assert.equal(remote.configuration, 'mcp_servers:\n  voicecan_recordings:\n    url: "https://device.example.com/mcp"\n');
+  assert.match(remote.verify_command ?? '', /'hermes' 'mcp' 'test' 'voicecan_recordings'/);
+  assert.equal(remote.install_command, null, 'Hermes remote entries are written to config.yaml, not added by command');
+});
+
+test('cloud agents get the address, not a configuration file', () => {
+  for (const client of ['dots', 'claude_duet'] as const) {
+    const remote = remoteClientConfiguration(client, 'https://device.example.com/mcp', ['recordings:read'], 'voicecan');
+    assert.equal(remote.configuration, 'https://device.example.com/mcp', `${client} pastes the address into its own UI`);
+    assert.equal(remote.install_command, null);
+    assert.equal(remote.verify_command, null);
+  }
 });

@@ -8,6 +8,7 @@ import test from 'node:test';
 import { buildServer } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { migrate } from '../src/migrate.js';
+import { assertMode } from './permission-assertions.js';
 
 function tarFileContents(archive: Buffer): Map<string, Buffer> {
   const files = new Map<string, Buffer>();
@@ -222,8 +223,8 @@ test('independent server setup, immutable upload, group isolation and device tra
   const backupAgain = await app.inject({ method: 'GET', url: '/api/v1/admin/backups/status', headers: adminHeaders });
   assert.equal(backupAgain.json().data.latest.created_at, automaticBackup.json().data.latest.created_at, 'unchanged credentials reuse a verified snapshot');
   const savedDirectory = automaticBackup.json().data.latest.directory as string;
-  assert.equal((await stat(savedDirectory)).mode & 0o777, 0o700);
-  assert.equal((await stat(join(savedDirectory, 'device-platform.sqlite'))).mode & 0o777, 0o600);
+  await assertMode(savedDirectory, 0o700);
+  await assertMode(join(savedDirectory, 'device-platform.sqlite'), 0o600);
   await writeFile(join(savedDirectory, 'token-pepper.key'), Buffer.alloc(32).toString('base64url'));
   const damagedBackup = await app.inject({ method: 'GET', url: '/api/v1/admin/backups/status', headers: adminHeaders });
   assert.equal(damagedBackup.json().data.current, false, 'a damaged recovery key must not be reported as verified');

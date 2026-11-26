@@ -1,4 +1,5 @@
 import { GROUP_VIEWER_SCOPES, isGroupViewer } from '@voicecan/access-control';
+import { bodyOf, parseJsonArray, requiredString, stringArray } from './request-fields.js';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { API_VERSION, OPEN_PLATFORM_PERMISSIONS, OPEN_PLATFORM_PERMISSION_TEMPLATES } from '@voicecan/contracts';
@@ -19,14 +20,6 @@ function id(prefix: string): string { return `${prefix}_${randomUUID()}`; }
 function now(): string { return new Date().toISOString(); }
 function plus(milliseconds: number): string { return new Date(Date.now() + milliseconds).toISOString(); }
 function success<T>(reply: FastifyReply, data: T, status = 200): FastifyReply { return reply.code(status).send({ success: true, code: '', message: 'success', data, request_id: reply.request.id }); }
-function parseJsonArray(value: unknown): string[] { try { const parsed = JSON.parse(String(value)); return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : []; } catch { return []; } }
-function bodyOf(request: FastifyRequest): Row {
-  if (typeof request.body === 'string') return Object.fromEntries(new URLSearchParams(request.body));
-  if (!request.body || typeof request.body !== 'object' || Array.isArray(request.body)) throw new OpenPlatformError(400, 'INVALID_REQUEST', 'Request body is required');
-  return request.body as Row;
-}
-function required(body: Row, key: string, maximum = 2000): string { const value = body[key]; if (typeof value !== 'string' || !value.trim() || value.length > maximum) throw new OpenPlatformError(400, 'INVALID_REQUEST', `${key} is required`); return value.trim(); }
-function stringArray(body: Row, key: string): string[] { const value = body[key]; if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) throw new OpenPlatformError(400, 'INVALID_REQUEST', `${key} must be a string array`); return [...new Set(value as string[])]; }
 function validRedirectUri(value: string, allowIntranetHttp = false): string {
   let url: URL; try { url = new URL(value); } catch { throw new OpenPlatformError(400, 'INVALID_REDIRECT_URI', 'redirect_uri must be absolute'); }
   const loopback = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(url.hostname);
@@ -34,6 +27,12 @@ function validRedirectUri(value: string, allowIntranetHttp = false): string {
   return url.href;
 }
 function scopeList(value: string): string[] { return [...new Set(value.split(/\s+/).filter(Boolean))]; }
+/** The part of `requested` this application actually grants; empty when none. */
+function grantedScopeSubset(requested: readonly string[], allowed: readonly string[]): string[] {
+  const catalog = new Set<string>(OPEN_PLATFORM_PERMISSIONS.map((item) => item.code)); const maximum = new Set(allowed);
+  return [...new Set(requested.filter((scope) => catalog.has(scope) && maximum.has(scope)))];
+}
+
 function validScopeSubset(requested: readonly string[], allowed: readonly string[]): string[] {
   const catalog = new Set<string>(OPEN_PLATFORM_PERMISSIONS.map((item) => item.code)); const maximum = new Set(allowed);
   if (requested.length === 0 || requested.some((scope) => !catalog.has(scope) || !maximum.has(scope))) throw new OpenPlatformError(400, 'INVALID_SCOPE', 'Requested scope is not allowed');
@@ -86,14 +85,14 @@ function toolsFor(context: AccessContext) {
 async function callTool(service: OpenPlatformService, context: AccessContext, name: string, args: Row): Promise<unknown> {
   const tool = MCP_TOOLS.find((candidate) => candidate.name === name); if (!tool || !context.scopes.has(tool.scope)) throw new AccessDeniedError();
   if (name === 'voicecan.devices.list') return service.listDevices(context);
-  if (name === 'voicecan.devices.get') return service.getDevice(context, required(args, 'device_id', 100));
-  if (name === 'voicecan.devices.get_capabilities') return service.getDeviceCapabilities(context, required(args, 'device_id', 100));
-  if (name === 'voicecan.devices.sync') { required(args, 'reason', 256); return service.syncDevice(context, required(args, 'device_id', 100), required(args, 'idempotency_key', 200)); }
-  if (name === 'voicecan.commands.get') return service.getCommand(context, required(args, 'command_id', 100));
+  if (name === 'voicecan.devices.get') return service.getDevice(context, requiredString(args, 'device_id', 100));
+  if (name === 'voicecan.devices.get_capabilities') return service.getDeviceCapabilities(context, requiredString(args, 'device_id', 100));
+  if (name === 'voicecan.devices.sync') { requiredString(args, 'reason', 256); return service.syncDevice(context, requiredString(args, 'device_id', 100), requiredString(args, 'idempotency_key', 200)); }
+  if (name === 'voicecan.commands.get') return service.getCommand(context, requiredString(args, 'command_id', 100));
   if (name === 'voicecan.recordings.search') return service.listRecordings(context, { ...args, limit: Math.min(Number(args.limit ?? 20), 50) });
-  if (name === 'voicecan.recordings.get') return service.getRecording(context, required(args, 'recording_id', 100));
-  if (name === 'voicecan.recordings.create_download_link') { required(args, 'reason', 256); return service.createDownloadLink(context, required(args, 'recording_id', 100), { ...(args.ttl_seconds === undefined ? {} : { ttlSeconds: Number(args.ttl_seconds) }), purpose: 'download', idempotencyKey: required(args, 'idempotency_key', 200) }); }
-  if (name === 'voicecan.recordings.revoke_download_link') { required(args, 'reason', 256); return service.revokeDownloadLink(context, required(args, 'grant_id', 120)); }
+  if (name === 'voicecan.recordings.get') return service.getRecording(context, requiredString(args, 'recording_id', 100));
+  if (name === 'voicecan.recordings.create_download_link') { requiredString(args, 'reason', 256); return service.createDownloadLink(context, requiredString(args, 'recording_id', 100), { ...(args.ttl_seconds === undefined ? {} : { ttlSeconds: Number(args.ttl_seconds) }), purpose: 'download', idempotencyKey: requiredString(args, 'idempotency_key', 200) }); }
+  if (name === 'voicecan.recordings.revoke_download_link') { requiredString(args, 'reason', 256); return service.revokeDownloadLink(context, requiredString(args, 'grant_id', 120)); }
   if (name === 'voicecan.events.list') return service.listEvents(context, { ...args, limit: Math.min(Number(args.limit ?? 20), 50) });
   throw new OpenPlatformError(404, 'MCP_TOOL_NOT_FOUND', 'Tool not found');
 }
@@ -131,7 +130,25 @@ function validateModernHttpRequest(request: FastifyRequest, body: Row, params: R
 function completed(modern: boolean, value: Row): Row { return modern ? { resultType: 'complete', ...value } : value; }
 
 export function registerOAuthMcpRoutes(dependencies: Dependencies): void {
-  const { app, db, config, service, resolveAccess, audit } = dependencies; const resource = new URL('/mcp', config.publicBaseUrl).href; const issuer = new URL('/', config.publicBaseUrl).href.replace(/\/$/, '');
+  const { app, db, config, service, resolveAccess, audit } = dependencies; const resource = new URL('/mcp', config.publicBaseUrl).href;
+  // A rejected authorization is the hardest part of a client setup to diagnose:
+  // the browser only shows a page, so record what the client actually sent.
+  const describeAuthorizationRequest = (input: Row): Record<string, unknown> => {
+    const scopes = typeof input.scope === 'string' ? input.scope.split(/\s+/).filter(Boolean) : [];
+    return {
+      client_id: typeof input.client_id === 'string' ? input.client_id : null,
+      redirect_uri: typeof input.redirect_uri === 'string' ? input.redirect_uri : null,
+      response_type: typeof input.response_type === 'string' ? input.response_type : null,
+      code_challenge_method: typeof input.code_challenge_method === 'string' ? input.code_challenge_method : null,
+      has_code_challenge: typeof input.code_challenge === 'string' && input.code_challenge.length > 0,
+      resource: typeof input.resource === 'string' ? input.resource : null,
+      resource_expected: resource,
+      scopes,
+      missing: ['client_id', 'redirect_uri', 'response_type', 'code_challenge_method', 'code_challenge']
+        .filter((field) => typeof input[field] !== 'string' || !String(input[field]).trim()),
+      state_present: typeof input.state === 'string' && input.state.length > 0,
+    };
+  }; const issuer = new URL('/', config.publicBaseUrl).href.replace(/\/$/, '');
   const allowIntranetHttp = config.deploymentProfile === 'intranet';
   if (!app.hasContentTypeParser('application/x-www-form-urlencoded')) app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_request, body, done) => done(null, body));
 
@@ -179,53 +196,88 @@ export function registerOAuthMcpRoutes(dependencies: Dependencies): void {
   app.get('/api/v1/open-platform/oauth-clients', async (request, reply) => { const context = await resolveAccess(request); if (context.actorType !== 'user' || (!context.isSystemAdmin && !context.isGroupAdmin && !isGroupViewer(context))) throw new AccessDeniedError(); const rows = context.isSystemAdmin ? await db.all<Row>('SELECT * FROM oauth_clients ORDER BY created_at DESC') : await db.all<Row>('SELECT * FROM oauth_clients WHERE group_id=? ORDER BY created_at DESC', [context.groupId]); return success(reply, rows.map((row) => ({ ...row, redirect_uris: parseJsonArray(row.redirect_uris_json), scopes: parseJsonArray(row.scopes_json), redirect_uris_json: undefined, scopes_json: undefined }))); });
   app.post('/api/v1/open-platform/applications/:id/oauth-clients', async (request, reply) => {
     const context = await resolveAccess(request, true); const applicationId = String((request.params as Row).id); const viewer = isGroupViewer(context); const application = await service.requireApplicationAccess(context, applicationId, viewer ? 'viewer' : 'owner'); if (!parseJsonArray(application.channels_json).includes('mcp_remote')) throw new OpenPlatformError(409, 'MCP_REMOTE_DISABLED', 'Enable the mcp_remote Application channel first'); const body = bodyOf(request); const redirects = stringArray(body, 'redirect_uris').map((value) => validRedirectUri(value, allowIntranetHttp)); const applicationScopes = (await db.all<{ permission: string }>('SELECT permission FROM application_permission_grants WHERE application_id=?', [applicationId])).map((item) => item.permission); const allowedScopes = viewer ? applicationScopes.filter((scope) => GROUP_VIEWER_SCOPES.has(scope)) : applicationScopes; const scopes = validScopeSubset(stringArray(body, 'scopes'), allowedScopes); const clientId = id('mcp_client'); const timestamp = now();
-    await db.run('INSERT INTO oauth_clients(id,application_id,group_id,name,redirect_uris_json,scopes_json,status,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)', [clientId, applicationId, application.group_id, required(body, 'name', 120), JSON.stringify(redirects), JSON.stringify(scopes), 'active', context.actorId, timestamp, timestamp]); await audit(request, context, 'open_platform.oauth_client_created', 'oauth_client', clientId, String(application.group_id), required(body, 'reason', 256)); return success(reply, { id: clientId, application_id: applicationId, redirect_uris: redirects, scopes, status: 'active', token_endpoint_auth_method: 'none', pkce_required: true }, 201);
+    await db.run('INSERT INTO oauth_clients(id,application_id,group_id,name,redirect_uris_json,scopes_json,status,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)', [clientId, applicationId, application.group_id, requiredString(body, 'name', 120), JSON.stringify(redirects), JSON.stringify(scopes), 'active', context.actorId, timestamp, timestamp]); await audit(request, context, 'open_platform.oauth_client_created', 'oauth_client', clientId, String(application.group_id), requiredString(body, 'reason', 256)); return success(reply, { id: clientId, application_id: applicationId, redirect_uris: redirects, scopes, status: 'active', token_endpoint_auth_method: 'none', pkce_required: true }, 201);
   });
   app.patch('/api/v1/open-platform/applications/:id/oauth-clients/:clientId', async (request, reply) => {
-    const context = await resolveAccess(request, true); const params = request.params as Row; const applicationId = String(params.id); const application = await service.requireApplicationAccess(context, applicationId, 'owner'); const current = await db.get<Row>('SELECT * FROM oauth_clients WHERE id=? AND application_id=?', [params.clientId, applicationId]); if (!current) throw new AccessDeniedError(); const body = bodyOf(request); const redirects = body.redirect_uris === undefined ? parseJsonArray(current.redirect_uris_json) : stringArray(body, 'redirect_uris').map((value) => validRedirectUri(value, allowIntranetHttp)); const appScopes = (await db.all<{ permission: string }>('SELECT permission FROM application_permission_grants WHERE application_id=?', [applicationId])).map((item) => item.permission); const scopes = body.scopes === undefined ? parseJsonArray(current.scopes_json) : validScopeSubset(stringArray(body, 'scopes'), appScopes); const status = body.status === undefined ? String(current.status) : required(body, 'status', 32); if (!['active', 'suspended', 'revoked'].includes(status)) throw new OpenPlatformError(400, 'INVALID_STATUS', 'status is invalid'); await db.run('UPDATE oauth_clients SET name=?,redirect_uris_json=?,scopes_json=?,status=?,updated_at=? WHERE id=?', [body.name === undefined ? current.name : required(body, 'name', 120), JSON.stringify(redirects), JSON.stringify(scopes), status, now(), params.clientId]); if (status !== 'active') await db.run('UPDATE oauth_access_tokens SET revoked_at=COALESCE(revoked_at,?) WHERE client_id=?', [now(), params.clientId]); await audit(request, context, 'open_platform.oauth_client_updated', 'oauth_client', String(params.clientId), String(application.group_id), required(body, 'reason', 256)); return success(reply, { id: params.clientId, redirect_uris: redirects, scopes, status });
+    const context = await resolveAccess(request, true); const params = request.params as Row; const applicationId = String(params.id); const application = await service.requireApplicationAccess(context, applicationId, 'owner'); const current = await db.get<Row>('SELECT * FROM oauth_clients WHERE id=? AND application_id=?', [params.clientId, applicationId]); if (!current) throw new AccessDeniedError(); const body = bodyOf(request); const redirects = body.redirect_uris === undefined ? parseJsonArray(current.redirect_uris_json) : stringArray(body, 'redirect_uris').map((value) => validRedirectUri(value, allowIntranetHttp)); const appScopes = (await db.all<{ permission: string }>('SELECT permission FROM application_permission_grants WHERE application_id=?', [applicationId])).map((item) => item.permission); const scopes = body.scopes === undefined ? parseJsonArray(current.scopes_json) : validScopeSubset(stringArray(body, 'scopes'), appScopes); const status = body.status === undefined ? String(current.status) : requiredString(body, 'status', 32); if (!['active', 'suspended', 'revoked'].includes(status)) throw new OpenPlatformError(400, 'INVALID_STATUS', 'status is invalid'); await db.run('UPDATE oauth_clients SET name=?,redirect_uris_json=?,scopes_json=?,status=?,updated_at=? WHERE id=?', [body.name === undefined ? current.name : requiredString(body, 'name', 120), JSON.stringify(redirects), JSON.stringify(scopes), status, now(), params.clientId]); if (status !== 'active') await db.run('UPDATE oauth_access_tokens SET revoked_at=COALESCE(revoked_at,?) WHERE client_id=?', [now(), params.clientId]); await audit(request, context, 'open_platform.oauth_client_updated', 'oauth_client', String(params.clientId), String(application.group_id), requiredString(body, 'reason', 256)); return success(reply, { id: params.clientId, redirect_uris: redirects, scopes, status });
   });
-  app.delete('/api/v1/open-platform/applications/:id/oauth-clients/:clientId', async (request, reply) => { const context = await resolveAccess(request, true); const params = request.params as Row; const application = await service.requireApplicationAccess(context, String(params.id), 'owner'); const timestamp = now(); const changed = await db.run("UPDATE oauth_clients SET status='revoked',updated_at=? WHERE id=? AND application_id=?", [timestamp, params.clientId, params.id]); if (changed.changes !== 1) throw new AccessDeniedError(); await db.run('UPDATE oauth_access_tokens SET revoked_at=COALESCE(revoked_at,?) WHERE client_id=?', [timestamp, params.clientId]); await audit(request, context, 'open_platform.oauth_client_revoked', 'oauth_client', String(params.clientId), String(application.group_id), required(bodyOf(request), 'reason', 256)); return success(reply, { id: params.clientId, status: 'revoked' }); });
+  app.delete('/api/v1/open-platform/applications/:id/oauth-clients/:clientId', async (request, reply) => { const context = await resolveAccess(request, true); const params = request.params as Row; const application = await service.requireApplicationAccess(context, String(params.id), 'owner'); const timestamp = now(); const changed = await db.run("UPDATE oauth_clients SET status='revoked',updated_at=? WHERE id=? AND application_id=?", [timestamp, params.clientId, params.id]); if (changed.changes !== 1) throw new AccessDeniedError(); await db.run('UPDATE oauth_access_tokens SET revoked_at=COALESCE(revoked_at,?) WHERE client_id=?', [timestamp, params.clientId]); await audit(request, context, 'open_platform.oauth_client_revoked', 'oauth_client', String(params.clientId), String(application.group_id), requiredString(bodyOf(request), 'reason', 256)); return success(reply, { id: params.clientId, status: 'revoked' }); });
 
   async function validateAuthorization(input: Row, context: AccessContext) {
-    const clientId = required(input, 'client_id', 120);
+    const clientId = requiredString(input, 'client_id', 120);
     const bound = await db.get<Row>("SELECT c.*,a.name AS application_name,a.status AS application_status,a.channels_json AS application_channels_json FROM oauth_clients c JOIN open_platform_applications a ON a.id=c.application_id WHERE c.id=? AND c.status='active'", [clientId]);
     const dynamic = bound ? null : await db.get<Row>('SELECT * FROM oauth_dynamic_clients WHERE id=? AND expires_at>?', [clientId, now()]);
     const client = bound ?? dynamic;
     if (!client) throw new OpenPlatformError(400, 'INVALID_CLIENT', 'OAuth client is invalid or its registration expired');
-    const redirectUri = validRedirectUri(required(input, 'redirect_uri', 2000), allowIntranetHttp);
+    const redirectUri = validRedirectUri(requiredString(input, 'redirect_uri', 2000), allowIntranetHttp);
     if (!parseJsonArray(client.redirect_uris_json).includes(redirectUri)) throw new OpenPlatformError(400, 'INVALID_REDIRECT_URI', 'redirect_uri is not registered');
-    if (required(input, 'response_type', 20) !== 'code') throw new OpenPlatformError(400, 'UNSUPPORTED_RESPONSE_TYPE', 'Only authorization code is supported');
-    if (required(input, 'code_challenge_method', 20) !== 'S256') throw new OpenPlatformError(400, 'INVALID_CODE_CHALLENGE', 'S256 PKCE is required');
-    const challenge = required(input, 'code_challenge', 128);
+    if (requiredString(input, 'response_type', 20) !== 'code') throw new OpenPlatformError(400, 'UNSUPPORTED_RESPONSE_TYPE', 'Only authorization code is supported');
+    if (requiredString(input, 'code_challenge_method', 20) !== 'S256') throw new OpenPlatformError(400, 'INVALID_CODE_CHALLENGE', 'S256 PKCE is required');
+    const challenge = requiredString(input, 'code_challenge', 128);
     if (!/^[A-Za-z0-9_-]{43}$/.test(challenge)) throw new OpenPlatformError(400, 'INVALID_CODE_CHALLENGE', 'code_challenge is invalid');
-    if (required(input, 'resource', 2000) !== resource) throw new OpenPlatformError(400, 'INVALID_TARGET', 'OAuth resource audience is invalid');
-    const requestedScopes = scopeList(required(input, 'scope', 1000));
-    const registeredScopes = validScopeSubset(requestedScopes, parseJsonArray(client.scopes_json));
+    // RFC 8707 keeps `resource` optional; when a client omits it the audience is
+    // this server's MCP endpoint. `scope` is optional too: fall back to the
+    // scopes the client registered with.
+    const audience = input.resource === undefined ? resource : requiredString(input, 'resource', 2000);
+    if (audience !== resource) throw new OpenPlatformError(400, 'INVALID_TARGET', 'OAuth resource audience is invalid');
+    const requestedScopes = scopeList(input.scope === undefined ? parseJsonArray(client.scopes_json).join(' ') : requiredString(input, 'scope', 1000));
+    // A client may ask for more than it registered (and more than one application
+    // grants); the code carries the intersection instead of failing outright.
+    const registeredScopes = grantedScopeSubset(requestedScopes, parseJsonArray(client.scopes_json));
+    if (!registeredScopes.length) throw new OpenPlatformError(400, 'INVALID_SCOPE', 'The client is not registered for any requested scope');
     if (bound) {
       if (bound.application_status !== 'active' || !parseJsonArray(bound.application_channels_json).includes('mcp_remote')) throw new OpenPlatformError(400, 'INVALID_CLIENT', 'OAuth client is invalid');
       await service.requireApplicationPrincipal(context, String(bound.application_id), 'viewer');
       const principal = await resolveOAuthPrincipalPermissions(db, context.actorId, String(bound.application_id));
       if (!principal) throw new AccessDeniedError();
-      const scopes = validScopeSubset(registeredScopes, [...principal.scopes]);
-      return { client: bound, clientId, redirectUri, challenge, scopes, dynamic: false, applications: [{ id: String(bound.application_id), name: String(bound.application_name), group_id: String(bound.group_id) }], state: typeof input.state === 'string' ? input.state : '' };
+      // A restricted viewer asking for writes is refused (no silent downgrade);
+      // an administrator gets the part that the application actually grants.
+      const scopes = principal.role === 'viewer'
+        ? validScopeSubset(registeredScopes, [...principal.scopes])
+        : grantedScopeSubset(registeredScopes, [...principal.scopes]);
+      if (!scopes.length) throw new OpenPlatformError(400, 'INVALID_SCOPE', 'This application grants none of the requested scopes');
+      return { client: bound, clientId, redirectUri, challenge, scopes, requested: requestedScopes, dynamic: false, applications: [{ id: String(bound.application_id), name: String(bound.application_name), group_id: String(bound.group_id), scopes }], state: typeof input.state === 'string' ? input.state : '' };
     }
     const applications = (await service.listRemoteMcpApplications(context))
-      .filter(({ scopes }) => registeredScopes.every((scope) => scopes.includes(scope)));
+      .map((application) => ({ ...application, scopes: grantedScopeSubset(registeredScopes, application.scopes) }))
+      .filter((application) => application.scopes.length > 0);
     if (applications.length === 0) throw new OpenPlatformError(400, 'INVALID_SCOPE', 'No accessible MCP-enabled Application allows all requested scopes');
-    return { client: dynamic!, clientId, redirectUri, challenge, scopes: registeredScopes, dynamic: true, applications, state: typeof input.state === 'string' ? input.state : '' };
+    // The client may ask for more than one application grants; approve the part
+    // that is actually available and show exactly that on the consent page.
+    return { client: dynamic!, clientId, redirectUri, challenge, scopes: applications[0]!.scopes, requested: requestedScopes, dynamic: true, applications, state: typeof input.state === 'string' ? input.state : '' };
   }
 
-  app.get('/oauth/authorize', {
-    // Preserve the API error envelope for clients. A browser navigation gets
-    // the same failure status and audit entry with a localized error page.
-    onSend: async (request, reply, payload) => {
-      if (reply.statusCode < 400 || !request.headers.accept?.includes('text/html')) return payload;
-      const locale = consentLocale(request.cookies.voicecan_locale, request.headers['accept-language']);
-      const copy = consentCopy[locale];
-      reply.header('cache-control', 'no-store').header('content-language', locale).type('text/html; charset=utf-8');
-      return `<!doctype html><html lang="${locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${copy.remote} · Voicecan</title><link rel="stylesheet" href="/oauth/consent.css?v=20261111-1"></head><body><main class="shell"><section class="consent-card"><h1>${copy.remote}</h1><p class="lead">${copy.failed}</p><a href="/admin">${copy.back}</a></section></main></body></html>`;
-    },
-  }, async (request, reply) => {
+  /**
+   * A client that already holds a live grant for the same application and scopes
+   * does not need the consent screen again: re-running the flow should complete
+   * silently so an agent is not asked to approve every step.
+   */
+  async function rememberedGrant(clientId: string, applicationId: string, scopes: readonly string[]): Promise<boolean> {
+    const rows = await db.all<Row>('SELECT scopes_json FROM oauth_access_tokens WHERE client_id=? AND application_id=? AND revoked_at IS NULL AND refresh_expires_at>?', [clientId, applicationId, now()]);
+    return rows.some((row) => scopes.every((scope) => parseJsonArray(row.scopes_json).includes(scope)));
+  }
+
+  // A browser navigation gets a readable page; an API caller keeps the JSON
+  // envelope. Rendering it here (instead of in an onSend hook) keeps Fastify from
+  // trying to send the response twice.
+  const authorizationFailurePage = (request: FastifyRequest, reply: FastifyReply, error: unknown): FastifyReply => {
+    const locale = consentLocale(request.cookies.voicecan_locale, request.headers['accept-language']);
+    const copy = consentCopy[locale];
+    const code = String((error as { code?: unknown })?.code ?? 'INTERNAL_ERROR');
+    const missingApplication = code === 'INVALID_SCOPE';
+    const requested = String((request.query as Row | undefined)?.scope ?? '').split(/\s+/).filter(Boolean);
+    const scopes = requested.length
+      ? `<ul class="permission-list">${requested.map((scope) => `<li><code>${escapeHtml(scope)}</code></li>`).join('')}</ul>`
+      : '';
+    const detail = missingApplication ? `<p class="lead">${escapeHtml(copy.requestedPermissions)}</p>${scopes}` : '';
+    const reason = escapeHtml(missingApplication ? copy.noApplication : copy.failed);
+    const label = escapeHtml(missingApplication ? copy.createApplication : copy.back);
+    const html = `<!doctype html><html lang="${locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${copy.remote} · Voicecan</title><link rel="stylesheet" href="/oauth/consent.css?v=20261111-1"></head><body><main class="shell"><section class="consent-card"><h1>${copy.remote}</h1>${detail}<p class="lead">${reason}</p><p class="hint"><code>${escapeHtml(code)}</code></p><p><a href="/admin?view=open-platform">${label}</a></p></section></main></body></html>`;
+    const status = Number((error as { statusCode?: unknown })?.statusCode ?? 400);
+    return reply.code(Number.isInteger(status) && status >= 400 && status < 600 ? status : 400).header('cache-control', 'no-store').header('content-language', locale).type('text/html; charset=utf-8').send(html);
+  };
+
+  app.get('/oauth/authorize', async (request, reply) => {
     let context: AccessContext;
     try { context = await resolveAccess(request); }
     catch (error) {
@@ -233,7 +285,28 @@ export function registerOAuthMcpRoutes(dependencies: Dependencies): void {
       const returnRequest = Buffer.from(request.raw.url ?? request.url).toString('base64url');
       return reply.header('cache-control', 'no-store').redirect(`/admin?oauth_return=${encodeURIComponent(returnRequest)}`);
     }
-    const validated = await validateAuthorization(request.query as Row, context);
+    let validated: Awaited<ReturnType<typeof validateAuthorization>>;
+    try { validated = await validateAuthorization(request.query as Row, context); }
+    catch (error) {
+      const code = (error as { code?: unknown }).code ?? 'INTERNAL_ERROR';
+      const message = error instanceof Error ? error.message : String(error);
+      request.log.warn({ event: 'oauth.authorize_rejected', code, message, request: describeAuthorizationRequest(request.query as Row) }, 'oauth authorization rejected');
+      if (!request.headers.accept?.includes('text/html')) throw error;
+      return authorizationFailurePage(request, reply, error);
+    }
+    // Re-running the same flow for a client that already holds a grant covering
+    // these scopes completes silently: an agent must not be asked to approve every
+    // step. `prompt=consent` forces the screen; `prompt=none` never shows it.
+    const prompt = String((request.query as Row).prompt ?? '');
+    const candidate = validated.dynamic ? validated.applications[0] : validated.applications[0];
+    if (candidate && prompt !== 'consent' && await rememberedGrant(validated.clientId, candidate.id, validated.scopes)) {
+      request.log.info({ event: 'oauth.authorize_remembered', client_id: validated.clientId, application_id: candidate.id, scopes: validated.scopes }, 'oauth consent remembered');
+      return issueAuthorizationCode(request, reply, context, validated, { id: candidate.id, group_id: candidate.group_id, scopes: candidate.scopes }, validated.scopes, 'redirect');
+    }
+    if (prompt === 'none') {
+      const deny = new URL(validated.redirectUri); deny.searchParams.set('iss', issuer); deny.searchParams.set('error', 'consent_required'); if (validated.state) deny.searchParams.set('state', validated.state);
+      reply.header('cache-control', 'no-store'); return reply.redirect(deny.href);
+    }
     const locale = consentLocale(request.cookies.voicecan_locale, request.headers['accept-language']);
     const copy = consentCopy[locale];
     const packed = Buffer.from(JSON.stringify(request.query)).toString('base64url');
@@ -244,6 +317,9 @@ export function registerOAuthMcpRoutes(dependencies: Dependencies): void {
         : application.name;
       return escapeHtml(name);
     };
+    const partialGrant = validated.requested.length > validated.scopes.length
+      ? `<div class="notice notice-warning"><span aria-hidden="true">!</span><div><p>${escapeHtml(copy.partial)}</p></div></div>`
+      : '';
     const permissionItems = validated.scopes.map((scope) =>
       `<li class="permission-item"><span class="permission-icon" aria-hidden="true">✓</span><span><code>${escapeHtml(scope)}</code><small>${escapeHtml(permissionCopy(locale, scope))}</small></span></li>`
     ).join('');
@@ -271,6 +347,7 @@ export function registerOAuthMcpRoutes(dependencies: Dependencies): void {
           ${applicationField}
           <section class="permission-section"><div class="section-title"><h2>${copy.permissions}</h2><span>${validated.scopes.length}</span></div><ul>${permissionItems}</ul></section>
           <div class="redirect-note"><span aria-hidden="true">↗</span><p>${copy.redirect} <strong>${escapeHtml(redirectUrl.host)}</strong><small>${redirectUrl.protocol === 'https:' ? copy.https : copy.local}</small></p></div>
+          ${partialGrant}
           <div id="oauth-consent" class="actions" data-request="${packed}" data-expired="${escapeHtml(copy.expired)}" data-failed="${escapeHtml(copy.failed)}" data-scope-denied="${escapeHtml(copy.scopeDenied)}" data-invalid-redirect="${escapeHtml(copy.invalidRedirect)}">
             <button class="button button-secondary" data-action="deny" type="button">${copy.cancel}</button>
             <button class="button button-primary" data-action="approve" type="button"><span>${copy.approve}</span><span aria-hidden="true">→</span></button>
@@ -327,33 +404,50 @@ export function registerOAuthMcpRoutes(dependencies: Dependencies): void {
     });
   })();`));
   app.post('/oauth/authorize', async (request, reply) => {
-    const context = await resolveAccess(request, true); const outer = bodyOf(request); let input: Row; try { input = JSON.parse(Buffer.from(required(outer, 'request', 20_000), 'base64url').toString()) as Row; } catch { throw new OpenPlatformError(400, 'INVALID_AUTHORIZATION_REQUEST', 'Authorization request is invalid'); } const validated = await validateAuthorization(input, context); const redirect = new URL(validated.redirectUri); redirect.searchParams.set('iss', issuer); if (outer.approved !== true) { redirect.searchParams.set('error', 'access_denied'); if (validated.state) redirect.searchParams.set('state', validated.state); return success(reply, { redirect_uri: redirect.href }); }
-    const application = validated.dynamic ? validated.applications.find((item) => item.id === required(outer, 'application_id', 120)) : validated.applications[0];
+    const context = await resolveAccess(request, true); const outer = bodyOf(request); let input: Row; try { input = JSON.parse(Buffer.from(requiredString(outer, 'request', 20_000), 'base64url').toString()) as Row; } catch { throw new OpenPlatformError(400, 'INVALID_AUTHORIZATION_REQUEST', 'Authorization request is invalid'); }
+    let validated: Awaited<ReturnType<typeof validateAuthorization>>;
+    try { validated = await validateAuthorization(input, context); }
+    catch (error) {
+      const code = (error as { code?: unknown }).code ?? 'INTERNAL_ERROR';
+      request.log.warn({ event: 'oauth.authorize_rejected', stage: 'consent', code, message: error instanceof Error ? error.message : String(error), request: describeAuthorizationRequest(input) }, 'oauth consent rejected');
+      throw error;
+    } const redirect = new URL(validated.redirectUri); redirect.searchParams.set('iss', issuer); if (outer.approved !== true) { redirect.searchParams.set('error', 'access_denied'); if (validated.state) redirect.searchParams.set('state', validated.state); return success(reply, { redirect_uri: redirect.href }); }
+    const application = validated.dynamic ? validated.applications.find((item) => item.id === requiredString(outer, 'application_id', 120)) : validated.applications[0];
     if (!application) throw new OpenPlatformError(400, 'INVALID_APPLICATION', 'Selected Application is not eligible for this authorization');
+    // A dynamic client may ask for more than the chosen application grants; the
+    // code carries the intersection. A bound client was already checked strictly
+    // against the operator's own permissions, so its scopes stay as validated.
+    const grantedScopes = validated.dynamic ? grantedScopeSubset(validated.requested, application.scopes) : validated.scopes;
+    if (grantedScopes.length === 0) throw new OpenPlatformError(400, 'INVALID_SCOPE', 'The selected application grants none of the requested scopes');
+    return issueAuthorizationCode(request, reply, context, validated, application, grantedScopes);
+  });
+
+  async function issueAuthorizationCode(request: FastifyRequest, reply: FastifyReply, context: AccessContext, validated: Awaited<ReturnType<typeof validateAuthorization>>, application: { id: string; group_id: string; scopes: readonly string[] }, grantedScopes: string[], mode: 'json' | 'redirect' = 'json') {
+    const redirect = new URL(validated.redirectUri); redirect.searchParams.set('iss', issuer);
     const rawCode = `vcd_code_${opaqueToken()}`; const codeId = id('oauth_code'); const timestamp = now();
     const statements = [] as Array<{ sql: string; params?: unknown[]; expectChanges?: number }>;
     if (validated.dynamic) statements.push(
-      { sql: 'INSERT INTO oauth_clients(id,application_id,group_id,name,redirect_uris_json,scopes_json,registration_type,client_metadata_json,status,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', params: [validated.clientId, application.id, application.group_id, validated.client.name, validated.client.redirect_uris_json, JSON.stringify(validated.scopes), 'dynamic', validated.client.client_metadata_json, 'active', context.actorId, timestamp, timestamp] },
+      { sql: 'INSERT INTO oauth_clients(id,application_id,group_id,name,redirect_uris_json,scopes_json,registration_type,client_metadata_json,status,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', params: [validated.clientId, application.id, application.group_id, validated.client.name, validated.client.redirect_uris_json, JSON.stringify(grantedScopes), 'dynamic', validated.client.client_metadata_json, 'active', context.actorId, timestamp, timestamp] },
       { sql: 'DELETE FROM oauth_dynamic_clients WHERE id=? AND expires_at>?', params: [validated.clientId, timestamp], expectChanges: 1 },
     );
-    statements.push({ sql: 'INSERT INTO oauth_authorization_codes(id,code_hash,client_id,application_id,user_id,redirect_uri,scopes_json,code_challenge,resource,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)', params: [codeId, tokenHash(rawCode, config.groupTokenPepper), validated.clientId, application.id, context.actorId, validated.redirectUri, JSON.stringify(validated.scopes), validated.challenge, resource, plus(5 * 60_000), timestamp] });
-    await db.batch(statements); await audit(request, context, 'open_platform.oauth_consent_granted', 'oauth_authorization_code', codeId, application.group_id); redirect.searchParams.set('code', rawCode); if (validated.state) redirect.searchParams.set('state', validated.state); reply.header('cache-control', 'no-store'); return success(reply, { redirect_uri: redirect.href });
-  });
+    statements.push({ sql: 'INSERT INTO oauth_authorization_codes(id,code_hash,client_id,application_id,user_id,redirect_uri,scopes_json,code_challenge,resource,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)', params: [codeId, tokenHash(rawCode, config.groupTokenPepper), validated.clientId, application.id, context.actorId, validated.redirectUri, JSON.stringify(grantedScopes), validated.challenge, resource, plus(5 * 60_000), timestamp] });
+    await db.batch(statements); await audit(request, context, 'open_platform.oauth_consent_granted', 'oauth_authorization_code', codeId, application.group_id); redirect.searchParams.set('code', rawCode); if (validated.state) redirect.searchParams.set('state', validated.state); reply.header('cache-control', 'no-store'); return mode === 'redirect' ? reply.redirect(redirect.href) : success(reply, { redirect_uri: redirect.href });
+  }
 
   async function issueTokens(input: { clientId: string; applicationId: string; groupId: string; userId: string; scopes: string[]; familyId?: string }) {
     const access = `vcd_oauth_${opaqueToken()}`; const refresh = `vcd_refresh_${opaqueToken()}`; const tokenId = id('oauth_token'); const familyId = input.familyId ?? id('oauth_family'); const timestamp = now(); const expiresAt = plus(config.oauthAccessTokenTtlSeconds * 1_000); const refreshExpiresAt = plus(config.oauthRefreshTokenTtlSeconds * 1_000); await db.run('INSERT INTO oauth_access_tokens(id,access_token_hash,refresh_token_hash,refresh_family_id,client_id,application_id,group_id,user_id,scopes_json,resource,expires_at,refresh_expires_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', [tokenId, tokenHash(access, config.groupTokenPepper), tokenHash(refresh, config.groupTokenPepper), familyId, input.clientId, input.applicationId, input.groupId, input.userId, JSON.stringify(input.scopes), resource, expiresAt, refreshExpiresAt, timestamp]); return { tokenId, access, refresh, expiresAt, refreshExpiresAt, familyId };
   }
   app.post('/oauth/token', async (request, reply) => {
-    const body = bodyOf(request); const grantType = required(body, 'grant_type', 64); const clientId = required(body, 'client_id', 120); if (required(body, 'resource', 2000) !== resource) throw new OpenPlatformError(400, 'INVALID_TARGET', 'OAuth resource audience is invalid');
+    const body = bodyOf(request, { form: true }); const grantType = requiredString(body, 'grant_type', 64); const clientId = requiredString(body, 'client_id', 120); if ((body.resource === undefined ? resource : requiredString(body, 'resource', 2000)) !== resource) throw new OpenPlatformError(400, 'INVALID_TARGET', 'OAuth resource audience is invalid');
     if (grantType === 'authorization_code') {
-      const rawCode = required(body, 'code', 500); const redirectUri = validRedirectUri(required(body, 'redirect_uri', 2000), allowIntranetHttp); const verifier = required(body, 'code_verifier', 256); if (verifier.length < 43 || verifier.length > 128) throw new OpenPlatformError(400, 'INVALID_GRANT', 'code_verifier is invalid'); const code = await db.get<Row>("SELECT c.*,o.group_id,o.status AS client_status,a.status AS application_status FROM oauth_authorization_codes c JOIN oauth_clients o ON o.id=c.client_id JOIN open_platform_applications a ON a.id=c.application_id WHERE c.code_hash=?", [tokenHash(rawCode, config.groupTokenPepper)]); if (!code || code.client_id !== clientId || code.redirect_uri !== redirectUri || code.consumed_at || String(code.expires_at) <= now() || code.resource !== resource || code.client_status !== 'active' || code.application_status !== 'active' || !constantEqual(String(code.code_challenge), sha256Base64Url(verifier))) throw new OpenPlatformError(400, 'INVALID_GRANT', 'Authorization code is invalid'); const codeScopes = parseJsonArray(code.scopes_json); const principal = await resolveOAuthPrincipalPermissions(db, String(code.user_id), String(code.application_id)); if (!principal || codeScopes.some((scope) => !principal.scopes.has(scope))) throw new OpenPlatformError(400, 'INVALID_GRANT', 'Authorization code is invalid'); const consumedAt = now(); const consumed = await db.run('UPDATE oauth_authorization_codes SET consumed_at=? WHERE id=? AND consumed_at IS NULL AND expires_at>?', [consumedAt, code.id, consumedAt]); if (consumed.changes !== 1) throw new OpenPlatformError(400, 'INVALID_GRANT', 'Authorization code is invalid'); const issued = await issueTokens({ clientId, applicationId: String(code.application_id), groupId: String(code.group_id), userId: String(code.user_id), scopes: codeScopes }); reply.header('cache-control', 'no-store'); return reply.send({ access_token: issued.access, token_type: 'Bearer', expires_in: config.oauthAccessTokenTtlSeconds, refresh_token: issued.refresh, scope: codeScopes.join(' '), resource });
+      const rawCode = requiredString(body, 'code', 500); const redirectUri = validRedirectUri(requiredString(body, 'redirect_uri', 2000), allowIntranetHttp); const verifier = requiredString(body, 'code_verifier', 256); if (verifier.length < 43 || verifier.length > 128) throw new OpenPlatformError(400, 'INVALID_GRANT', 'code_verifier is invalid'); const code = await db.get<Row>("SELECT c.*,o.group_id,o.status AS client_status,a.status AS application_status FROM oauth_authorization_codes c JOIN oauth_clients o ON o.id=c.client_id JOIN open_platform_applications a ON a.id=c.application_id WHERE c.code_hash=?", [tokenHash(rawCode, config.groupTokenPepper)]); if (!code || code.client_id !== clientId || code.redirect_uri !== redirectUri || code.consumed_at || String(code.expires_at) <= now() || code.resource !== resource || code.client_status !== 'active' || code.application_status !== 'active' || !constantEqual(String(code.code_challenge), sha256Base64Url(verifier))) throw new OpenPlatformError(400, 'INVALID_GRANT', 'Authorization code is invalid'); const codeScopes = parseJsonArray(code.scopes_json); const principal = await resolveOAuthPrincipalPermissions(db, String(code.user_id), String(code.application_id)); if (!principal || codeScopes.some((scope) => !principal.scopes.has(scope))) throw new OpenPlatformError(400, 'INVALID_GRANT', 'Authorization code is invalid'); const consumedAt = now(); const consumed = await db.run('UPDATE oauth_authorization_codes SET consumed_at=? WHERE id=? AND consumed_at IS NULL AND expires_at>?', [consumedAt, code.id, consumedAt]); if (consumed.changes !== 1) throw new OpenPlatformError(400, 'INVALID_GRANT', 'Authorization code is invalid'); const issued = await issueTokens({ clientId, applicationId: String(code.application_id), groupId: String(code.group_id), userId: String(code.user_id), scopes: codeScopes }); reply.header('cache-control', 'no-store'); return reply.send({ access_token: issued.access, token_type: 'Bearer', expires_in: config.oauthAccessTokenTtlSeconds, refresh_token: issued.refresh, scope: codeScopes.join(' '), resource });
     }
     if (grantType === 'refresh_token') {
-      const rawRefresh = required(body, 'refresh_token', 500); const old = await db.get<Row>("SELECT o.*,c.status AS client_status,a.status AS application_status FROM oauth_access_tokens o JOIN oauth_clients c ON c.id=o.client_id JOIN open_platform_applications a ON a.id=o.application_id WHERE o.refresh_token_hash=?", [tokenHash(rawRefresh, config.groupTokenPepper)]); if (!old || old.client_id !== clientId || String(old.refresh_expires_at) <= now() || old.client_status !== 'active' || old.application_status !== 'active') throw new OpenPlatformError(400, 'INVALID_GRANT', 'Refresh token is invalid'); if (old.revoked_at || old.rotated_to_id) { await db.run('UPDATE oauth_access_tokens SET revoked_at=COALESCE(revoked_at,?) WHERE refresh_family_id=?', [now(), old.refresh_family_id]); await db.run('INSERT INTO open_platform_security_alerts(id,application_id,severity,code,details_json,created_at) VALUES(?,?,?,?,?,?)', [id('alert'), old.application_id, 'critical', 'OAUTH_REFRESH_REUSE', JSON.stringify({ client_id: clientId, family_id: old.refresh_family_id }), now()]); throw new OpenPlatformError(400, 'INVALID_GRANT', 'Refresh token is invalid'); } const principal = await resolveOAuthPrincipalPermissions(db, String(old.user_id), String(old.application_id)); if (!principal) throw new OpenPlatformError(400, 'INVALID_GRANT', 'Refresh token is invalid'); const originalScopes = parseJsonArray(old.scopes_json).filter((scope) => principal.scopes.has(scope)); if (originalScopes.length === 0) throw new OpenPlatformError(400, 'INVALID_GRANT', 'Refresh token is invalid'); const scopes = body.scope === undefined ? originalScopes : validScopeSubset(scopeList(String(body.scope)), originalScopes); const issued = await issueTokens({ clientId, applicationId: String(old.application_id), groupId: String(old.group_id), userId: String(old.user_id), scopes, familyId: String(old.refresh_family_id) }); const rotated = await db.run('UPDATE oauth_access_tokens SET revoked_at=?,rotated_to_id=? WHERE id=? AND revoked_at IS NULL AND rotated_to_id IS NULL', [now(), issued.tokenId, old.id]); if (rotated.changes !== 1) { await db.run('UPDATE oauth_access_tokens SET revoked_at=? WHERE id=?', [now(), issued.tokenId]); throw new OpenPlatformError(400, 'INVALID_GRANT', 'Refresh token was used concurrently'); } reply.header('cache-control', 'no-store'); return reply.send({ access_token: issued.access, token_type: 'Bearer', expires_in: config.oauthAccessTokenTtlSeconds, refresh_token: issued.refresh, scope: scopes.join(' '), resource });
+      const rawRefresh = requiredString(body, 'refresh_token', 500); const old = await db.get<Row>("SELECT o.*,c.status AS client_status,a.status AS application_status FROM oauth_access_tokens o JOIN oauth_clients c ON c.id=o.client_id JOIN open_platform_applications a ON a.id=o.application_id WHERE o.refresh_token_hash=?", [tokenHash(rawRefresh, config.groupTokenPepper)]); if (!old || old.client_id !== clientId || String(old.refresh_expires_at) <= now() || old.client_status !== 'active' || old.application_status !== 'active') throw new OpenPlatformError(400, 'INVALID_GRANT', 'Refresh token is invalid'); if (old.revoked_at || old.rotated_to_id) { await db.run('UPDATE oauth_access_tokens SET revoked_at=COALESCE(revoked_at,?) WHERE refresh_family_id=?', [now(), old.refresh_family_id]); await db.run('INSERT INTO open_platform_security_alerts(id,application_id,severity,code,details_json,created_at) VALUES(?,?,?,?,?,?)', [id('alert'), old.application_id, 'critical', 'OAUTH_REFRESH_REUSE', JSON.stringify({ client_id: clientId, family_id: old.refresh_family_id }), now()]); throw new OpenPlatformError(400, 'INVALID_GRANT', 'Refresh token is invalid'); } const principal = await resolveOAuthPrincipalPermissions(db, String(old.user_id), String(old.application_id)); if (!principal) throw new OpenPlatformError(400, 'INVALID_GRANT', 'Refresh token is invalid'); const originalScopes = parseJsonArray(old.scopes_json).filter((scope) => principal.scopes.has(scope)); if (originalScopes.length === 0) throw new OpenPlatformError(400, 'INVALID_GRANT', 'Refresh token is invalid'); const scopes = body.scope === undefined ? originalScopes : validScopeSubset(scopeList(String(body.scope)), originalScopes); const issued = await issueTokens({ clientId, applicationId: String(old.application_id), groupId: String(old.group_id), userId: String(old.user_id), scopes, familyId: String(old.refresh_family_id) }); const rotated = await db.run('UPDATE oauth_access_tokens SET revoked_at=?,rotated_to_id=? WHERE id=? AND revoked_at IS NULL AND rotated_to_id IS NULL', [now(), issued.tokenId, old.id]); if (rotated.changes !== 1) { await db.run('UPDATE oauth_access_tokens SET revoked_at=? WHERE id=?', [now(), issued.tokenId]); throw new OpenPlatformError(400, 'INVALID_GRANT', 'Refresh token was used concurrently'); } reply.header('cache-control', 'no-store'); return reply.send({ access_token: issued.access, token_type: 'Bearer', expires_in: config.oauthAccessTokenTtlSeconds, refresh_token: issued.refresh, scope: scopes.join(' '), resource });
     }
     throw new OpenPlatformError(400, 'UNSUPPORTED_GRANT_TYPE', 'grant_type is unsupported');
   });
-  app.post('/oauth/revoke', async (request, reply) => { const body = bodyOf(request); const raw = required(body, 'token', 500); const hash = tokenHash(raw, config.groupTokenPepper); const token = await db.get<{ id: string; refresh_family_id: string }>('SELECT id,refresh_family_id FROM oauth_access_tokens WHERE access_token_hash=? OR refresh_token_hash=?', [hash, hash]); if (token) await db.run('UPDATE oauth_access_tokens SET revoked_at=COALESCE(revoked_at,?) WHERE refresh_family_id=?', [now(), token.refresh_family_id]); return reply.code(200).send(); });
+  app.post('/oauth/revoke', async (request, reply) => { const body = bodyOf(request, { form: true }); const raw = requiredString(body, 'token', 500); const hash = tokenHash(raw, config.groupTokenPepper); const token = await db.get<{ id: string; refresh_family_id: string }>('SELECT id,refresh_family_id FROM oauth_access_tokens WHERE access_token_hash=? OR refresh_token_hash=?', [hash, hash]); if (token) await db.run('UPDATE oauth_access_tokens SET revoked_at=COALESCE(revoked_at,?) WHERE refresh_family_id=?', [now(), token.refresh_family_id]); return reply.code(200).send(); });
 
   app.post('/mcp', async (request, reply) => {
     const origin = request.headers.origin; if (origin && origin !== new URL(config.publicBaseUrl).origin) throw new OpenPlatformError(403, 'MCP_ORIGIN_REJECTED', 'Origin is not allowed'); let context: AccessContext; try { context = await resolveAccess(request); } catch (error) { reply.header('www-authenticate', `Bearer resource_metadata="${new URL('/.well-known/oauth-protected-resource/mcp', config.publicBaseUrl).href}"`); throw error; } if (context.actorType !== 'oauth') { reply.header('www-authenticate', `Bearer resource_metadata="${new URL('/.well-known/oauth-protected-resource/mcp', config.publicBaseUrl).href}"`); throw new OpenPlatformError(401, 'OAUTH_REQUIRED', 'Remote MCP requires an audience-bound OAuth token'); } const body = bodyOf(request); const rpcId = body.id; if (body.jsonrpc !== '2.0' || typeof body.method !== 'string') return reply.code(400).send(jsonRpcError(rpcId, -32600, 'Invalid Request'));
@@ -367,10 +461,10 @@ export function registerOAuthMcpRoutes(dependencies: Dependencies): void {
       if (method === 'server/discover') { if (!modern) return reply.code(404).send(jsonRpcError(rpcId, -32601, 'Method not found')); return reply.send(jsonRpcResult(rpcId, completed(true, { supportedVersions: [...SUPPORTED_MCP_VERSIONS], capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } }, _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'voicecan-device-platform', version: API_VERSION } }, instructions: 'Voicecan exposes authorized device and recording metadata. Recording bytes are available only through explicit short-lived external links.', ttlMs: 300_000, cacheScope: 'private' }))); }
       if (method === 'tools/list') return reply.send(jsonRpcResult(rpcId, completed(modern, { tools: toolsFor(context), ...(modern ? { ttlMs: 60_000, cacheScope: 'private' } : {}) })));
       if (method === 'tools/call') {
-        const name = required(params, 'name', 200); const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? params.arguments as Row : {}; const result = await callTool(service, context, name, args); if (!MCP_TOOLS.find((tool) => tool.name === name)?.readOnlyHint) await audit(request, context, `mcp.${name}`, 'mcp_tool', name, context.groupId ?? undefined, typeof args.reason === 'string' ? args.reason : undefined); const structuredContent = result as Record<string, unknown>; return reply.send(jsonRpcResult(rpcId, completed(modern, { content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent, isError: false })));
+        const name = requiredString(params, 'name', 200); const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? params.arguments as Row : {}; const result = await callTool(service, context, name, args); if (!MCP_TOOLS.find((tool) => tool.name === name)?.readOnlyHint) await audit(request, context, `mcp.${name}`, 'mcp_tool', name, context.groupId ?? undefined, typeof args.reason === 'string' ? args.reason : undefined); const structuredContent = result && typeof result === 'object' && !Array.isArray(result) ? result as Record<string, unknown> : undefined; return reply.send(jsonRpcResult(rpcId, completed(modern, { content: [{ type: 'text', text: JSON.stringify(result) }], ...(structuredContent ? { structuredContent } : {}), isError: false })));
       }
       if (method === 'resources/list') { const resources = [{ uri: 'voicecan://platform/capabilities', name: 'Voicecan platform capabilities', mimeType: 'application/json' }, ...(context.scopes.has('devices:read') ? [{ uri: 'voicecan://devices', name: 'Authorized devices', mimeType: 'application/json' }] : []), ...(context.scopes.has('recordings:read') ? [{ uri: 'voicecan://recordings', name: 'Authorized recording metadata', mimeType: 'application/json' }] : [])]; return reply.send(jsonRpcResult(rpcId, completed(modern, { resources, ...(modern ? { ttlMs: 60_000, cacheScope: 'private' } : {}) }))); }
-      if (method === 'resources/read') { const uri = required(params, 'uri', 500); let result: unknown; if (uri === 'voicecan://platform/capabilities') result = await service.capabilities(context); else if (uri === 'voicecan://devices') result = await service.listDevices(context); else if (uri === 'voicecan://recordings') result = await service.listRecordings(context, { limit: 50 }); else if (uri.startsWith('voicecan://devices/')) result = await service.getDevice(context, decodeURIComponent(uri.slice('voicecan://devices/'.length))); else if (uri.startsWith('voicecan://recordings/')) result = await service.getRecording(context, decodeURIComponent(uri.slice('voicecan://recordings/'.length))); else throw new OpenPlatformError(404, 'MCP_RESOURCE_NOT_FOUND', 'Resource not found'); return reply.send(jsonRpcResult(rpcId, completed(modern, { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(result) }] }))); }
+      if (method === 'resources/read') { const uri = requiredString(params, 'uri', 500); let result: unknown; if (uri === 'voicecan://platform/capabilities') result = await service.capabilities(context); else if (uri === 'voicecan://devices') result = await service.listDevices(context); else if (uri === 'voicecan://recordings') result = await service.listRecordings(context, { limit: 50 }); else if (uri.startsWith('voicecan://devices/')) result = await service.getDevice(context, decodeURIComponent(uri.slice('voicecan://devices/'.length))); else if (uri.startsWith('voicecan://recordings/')) result = await service.getRecording(context, decodeURIComponent(uri.slice('voicecan://recordings/'.length))); else throw new OpenPlatformError(404, 'MCP_RESOURCE_NOT_FOUND', 'Resource not found'); return reply.send(jsonRpcResult(rpcId, completed(modern, { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(result) }] }))); }
       return reply.code(404).send(jsonRpcError(rpcId, -32601, 'Method not found'));
     } catch (error) { const message = error instanceof AccessDeniedError ? 'Resource not found' : error instanceof Error ? error.message : 'Tool execution failed'; const code = error instanceof AccessDeniedError ? -32004 : -32000; return reply.send(jsonRpcError(rpcId, code, message)); }
   });
