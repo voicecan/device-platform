@@ -8,6 +8,9 @@ import type { Readable } from 'node:stream';
 import Fastify, { LogController, type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import cookie from '@fastify/cookie';
 import websocket from '@fastify/websocket';
+import { mapDevice } from './row-mappers.js';
+import { HttpError } from './http-error.js';
+import { bodyOf, optionalString, requiredString } from './request-fields.js';
 import { API_VERSION, normalizeOpenPlatformPermissions, type AuthUser, type Device, type DeviceControl, type DeviceStatusSnapshot, type RecordingFile } from '@voicecan/contracts';
 import { AccessDeniedError, isGroupViewer, requireGroup, requireGroupAdmin, requireGroupReader, requireScope, requireSystemAdmin, sqlGroupGuard, type AccessContext } from '@voicecan/access-control';
 import { inspectFirmwarePackage, loadNodeGatewayCore, prepareFirmwarePackage } from '@voicecan/device-core/node';
@@ -69,10 +72,6 @@ const deviceProvisioningCredentialTtlMs = 30 * 60_000;
 export type DeviceServerInstance = FastifyInstance & {
   beginDrain: () => void;
 };
-
-class HttpError extends Error {
-  constructor(readonly statusCode: number, readonly code: string, message: string, readonly data?: Readonly<Record<string, unknown>>) { super(message); }
-}
 
 function id(prefix: string): string { return `${prefix}_${randomUUID()}`; }
 function now(): string { return new Date().toISOString(); }
@@ -192,21 +191,6 @@ async function storeFirmwareStream(config: ServerConfig, objectId: string, strea
     await handle.close().catch(() => undefined); await rm(temporaryPath, { force: true }).catch(() => undefined); throw error;
   }
 }
-function bodyOf(request: FastifyRequest): Record<string, unknown> {
-  if (!request.body || typeof request.body !== 'object' || Array.isArray(request.body)) throw new HttpError(400, 'INVALID_REQUEST', 'JSON object required');
-  return request.body as Record<string, unknown>;
-}
-function requiredString(body: Record<string, unknown>, key: string, maximum = 512): string {
-  const value = body[key];
-  if (typeof value !== 'string' || !value.trim() || value.length > maximum) throw new HttpError(400, 'INVALID_REQUEST', `${key} is required`);
-  return value.trim();
-}
-function optionalString(body: Record<string, unknown>, key: string, maximum = 512): string | null {
-  const value = body[key];
-  if (value === undefined || value === null || value === '') return null;
-  if (typeof value !== 'string' || value.length > maximum) throw new HttpError(400, 'INVALID_REQUEST', `${key} is invalid`);
-  return value.trim();
-}
 function requiredInteger(body: Record<string, unknown>, key: string, minimum = 0): number {
   const value = body[key];
   if (!Number.isSafeInteger(value) || (value as number) < minimum) throw new HttpError(400, 'INVALID_REQUEST', `${key} must be an integer`);
@@ -266,18 +250,6 @@ type AuthRow = {
   application_channels_json?: string;
 };
 
-function mapDevice(row: Row): Device {
-  return {
-    id: String(row.id), display_name: row.display_name === null || row.display_name === undefined ? null : String(row.display_name), manufacturer: String(row.manufacturer), sn: String(row.sn),
-    model: row.model === null ? null : String(row.model),
-    hardware_version: row.hardware_version === null || row.hardware_version === undefined ? null : String(row.hardware_version),
-    firmware_version: row.firmware_version === null ? null : String(row.firmware_version),
-    group_id: String(row.group_id), ownership_epoch: Number(row.ownership_epoch),
-    online: Boolean(row.online), last_seen_at: row.last_seen_at === null ? null : String(row.last_seen_at),
-    attention_muted_at: row.attention_muted_at === null || row.attention_muted_at === undefined ? null : String(row.attention_muted_at),
-    created_at: String(row.created_at), updated_at: String(row.updated_at),
-  };
-}
 
 function nullableNumber(value: unknown): number | null { return value === null || value === undefined ? null : Number(value); }
 function nullableBoolean(value: unknown): boolean | null { return value === null || value === undefined ? null : Boolean(value); }

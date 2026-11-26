@@ -13,14 +13,13 @@ import { BindingPreparation, BindingServerIssue } from './binding-preparation.js
 import { bindingBrowserRequest } from './binding-browser-session.js';
 import { bindingIntentPollMs, nextBindingPollDelay, webBindingStep } from './binding-preparation-state.js';
 import { newBindingPathUrl } from './navigation.js';
-import { AdvancedApplicationWorkspace, OnlineApiPage, OpenPlatformWorkspace } from './open-platform-workspace.js';
+import { AdvancedApplicationWorkspace, OpenPlatformWorkspace } from './open-platform-workspace.js';
 
-export type View = 'overview' | 'devices' | 'files' | 'provision' | 'groups' | 'users' | 'open-platform' | 'online-api' | 'connection-management' | 'open-platform-overview' | 'permission-catalog' | 'oauth-clients' | 'call-logs' | 'download-grants' | 'security-alerts' | 'events' | 'inspector' | 'storage' | 'audit' | 'profile';
+export type View = 'overview' | 'devices' | 'files' | 'provision' | 'groups' | 'users' | 'open-platform' | 'connection-management' | 'open-platform-overview' | 'permission-catalog' | 'oauth-clients' | 'call-logs' | 'download-grants' | 'security-alerts' | 'events' | 'inspector' | 'storage' | 'audit' | 'profile';
 
 export const labels: Record<View, string> = {
   profile: 'Personal information',
-  'online-api': 'Online API',
-  overview: 'Overview', devices: 'Devices', files: 'Recording files', provision: 'Bind device', groups: 'Groups', users: 'Users', 'open-platform': 'AI connections', 'connection-management': 'Custom links', 'open-platform-overview': 'Open platform overview', 'permission-catalog': 'Permission catalog', 'oauth-clients': 'OAuth / MCP clients', 'call-logs': 'API and MCP call logs', 'download-grants': 'Temporary download grants', 'security-alerts': 'Security alerts', events: 'Events', inspector: 'Delivery inspector', storage: 'Storage', audit: 'Audit log',
+  overview: 'Overview', devices: 'Devices', files: 'Recording files', provision: 'Bind device', groups: 'Groups', users: 'Users', 'open-platform': 'Agent Access', 'connection-management': 'Advanced', 'open-platform-overview': 'Open platform overview', 'permission-catalog': 'Permission catalog', 'oauth-clients': 'OAuth / MCP clients', 'call-logs': 'API and MCP call logs', 'download-grants': 'Temporary download grants', 'security-alerts': 'Security alerts', events: 'Events', inspector: 'Delivery inspector', storage: 'Storage', audit: 'Audit log',
 };
 
 export const navGroups: readonly { label: string; items: readonly View[] }[] = [
@@ -52,7 +51,6 @@ function WorkspaceContent({ view, t, run, locale, onNavigateDevice, canExportBac
   if (readOnly && (view === 'groups' || view === 'users')) return <ReadOnlyDirectory view={view} t={t}/>;
   if (readOnly && view === 'provision') return <BindingPreview t={t}/>;
   if (view === 'open-platform') return <OpenPlatformWorkspace t={t} canConfigure={Boolean(isSystemAdmin || isGroupAdmin) && !readOnly}/>;
-  if (view === 'online-api') return <OnlineApiPage t={t} canConfigure={Boolean(isSystemAdmin || isGroupAdmin) && !readOnly}/>;
   if (view === 'connection-management') return <AdvancedApplicationWorkspace t={t} run={run} initialTab="Overview" initialGroupId="" readOnly={readOnly}/>;
   if (view === 'groups') return isSystemAdmin || isGroupAdmin ? <GroupsWorkspace t={t} run={run} isSystemAdmin={isSystemAdmin}/> : <div className="inline-alert inline-alert-error">{t('Group Administrator access is required.')}</div>;
   if (view === 'users') return isSystemAdmin ? <UsersWorkspace t={t} run={run} /> : <div className="inline-alert inline-alert-error">{t('System Administrator access is required.')}</div>;

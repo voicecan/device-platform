@@ -3,6 +3,7 @@ import { errorCopy, LocaleContext, type Locale } from './i18n.js';
 import { useContext, useEffect, useState } from 'react';
 import { api, errorMessage } from './api.js';
 import { Button, Icon } from './ui.js';
+import { formatBytes } from './format.js';
 import type { Translate } from './ui.js';
 import type { View } from './workspaces.js';
 
@@ -36,7 +37,7 @@ type OverviewData = {
 type IconName = Parameters<typeof Icon>[0]['name'];
 type Tone = 'danger' | 'warning';
 type NavigateOptions = { recordingStatus?: string };
-type Attention = { key: string; tone: Tone; icon: IconName; title: string; detail: string; action: string; target: View; recordingStatus?: string };
+type Attention = { key: string; tone: Tone; icon: IconName; title: string; detail: string; action: string; target: View; recordingStatus?: string; deviceIds?: string[] };
 type Kpi = { key: string; label: string; value: string; sub: string; icon: IconName; target: View; recordingStatus?: string; tone?: Tone; disabled?: boolean };
 
 const REFRESH_MS = 30_000;
@@ -58,14 +59,6 @@ function number(value: number | undefined, locale: Locale): string {
   return value === undefined ? '—' : value.toLocaleString(locale);
 }
 
-function bytes(value: number | undefined): string {
-  if (value === undefined || !Number.isFinite(value) || value < 0) return '—';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let size = value;
-  let unit = 0;
-  while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit += 1; }
-  return `${size >= 10 || unit === 0 ? size.toFixed(unit === 0 ? 0 : 1) : size.toFixed(2)} ${units[unit]}`;
-}
 
 function percent(value: number, locale: Locale): string {
   return `${(Math.max(0, value) * 100).toLocaleString(locale, { maximumFractionDigits: 1 })}%`;
@@ -112,6 +105,8 @@ export function Overview({ t, health, onNavigate, onSelectDevice, isSystemAdmin,
   const [error, setError] = useState('');
   const [updatedAt, setUpdatedAt] = useState<Date>();
   const [refresh, setRefresh] = useState(0);
+  const [mutingAttention, setMutingAttention] = useState(false);
+  const [muteError, setMuteError] = useState('');
 
   const canSeeGroupData = isSystemAdmin || hasGroup;
   const canSeePlatform = isSystemAdmin || isGroupAdmin || isViewer;
@@ -133,7 +128,7 @@ export function Overview({ t, health, onNavigate, onSelectDevice, isSystemAdmin,
       }
       const results = await Promise.allSettled([
         api<DevicePage>('/admin/devices?limit=6'),
-        api<DevicePage>('/admin/devices?limit=3&online=false&attention=active'),
+        api<DevicePage>('/admin/devices?limit=50&online=false&attention=active'),
         api<CountPage>('/files?limit=1&status=pending'),
         api<CountPage>('/files?limit=1&status=failed&attention=active'),
         api<CountPage>('/files?limit=1'),
@@ -182,6 +177,17 @@ export function Overview({ t, health, onNavigate, onSelectDevice, isSystemAdmin,
         : undefined;
   const noDevices = canSeeGroupData && deviceTotal === 0;
   const healthy = health === 'ready';
+  // Muting is the server-side way to stop an offline device from being counted;
+  // the same switch lives on the device page, so this only saves a detour.
+  const muteDevices = async (deviceIds: string[]): Promise<void> => {
+    if (!globalThis.confirm(t('Mute attention for these devices? They will no longer count as offline in Overview.'))) return;
+    setMutingAttention(true); setMuteError('');
+    try {
+      await Promise.all(deviceIds.map((deviceId) => api(`/devices/${encodeURIComponent(deviceId)}/attention`, { method: 'POST', body: JSON.stringify({ muted: true, reason: 'Muted from Overview' }) })));
+      setRefresh((value) => value + 1);
+    } catch (cause) { setMuteError(errorMessage(cause)); }
+    finally { setMutingAttention(false); }
+  };
 
   const offlineNames = (data.offline?.items ?? []).slice(0, 3).map((device) => deviceName(device, t));
   const attention: Attention[] = [];
@@ -191,6 +197,7 @@ export function Overview({ t, health, onNavigate, onSelectDevice, isSystemAdmin,
       title: t('{count} devices offline', { count: offlineAttention }),
       detail: offlineNames.length ? t('Offline: {names}', { names: offlineNames.join(', ') }) : t('A device has not contacted the server recently.'),
       action: t('View devices'), target: 'devices',
+      deviceIds: (data.offline?.items ?? []).map((device) => String(device.id)),
     });
   }
   if (failed && failed > 0) {
@@ -220,10 +227,10 @@ export function Overview({ t, health, onNavigate, onSelectDevice, isSystemAdmin,
 
   const kpis: Kpi[] = [
     { key: 'devices', label: t('Devices'), value: number(deviceTotal, locale), sub: data.devices ? t('{online} online · {offline} offline', { online: number(online, locale), offline: number(offline, locale) }) : t('Unavailable'), icon: 'device', target: 'devices' },
-    { key: 'pending', label: t('Pending sync'), value: number(pending, locale), sub: pending === undefined ? t('Unavailable') : t('Recordings waiting'), icon: 'transfer', target: 'files' },
+    { key: 'pending', label: t('Pending sync'), value: number(pending, locale), sub: pending === undefined ? t('Unavailable') : t('Recordings waiting'), icon: 'transfer', target: 'files', recordingStatus: 'pending' },
     { key: 'failed', label: t('Sync failures'), value: number(failed, locale), sub: failed === undefined ? t('Unavailable') : failed > 0 ? t('Needs attention') : t('None'), icon: 'pulse', target: 'files', recordingStatus: 'failed', ...(failed && failed > 0 ? { tone: 'danger' as const } : {}) },
     { key: 'recordings', label: t('Recordings'), value: number(recordings, locale), sub: recordings === undefined ? t('Unavailable') : t('Total recordings'), icon: 'file', target: 'files' },
-    ...(canSeeStorage ? [{ key: 'storage', label: t('Storage'), value: usage === undefined ? '—' : percent(usage, locale), sub: freeBytes === undefined ? t('Unavailable') : t('{free} free', { free: bytes(freeBytes) }), icon: 'storage' as const, target: 'storage' as const, ...(storageTone ? { tone: storageTone } : {}) }] : []),
+    ...(canSeeStorage ? [{ key: 'storage', label: t('Storage'), value: usage === undefined ? '—' : percent(usage, locale), sub: freeBytes === undefined ? t('Unavailable') : t('{free} free', { free: formatBytes(freeBytes) }), icon: 'storage' as const, target: 'storage' as const, ...(storageTone ? { tone: storageTone } : {}) }] : []),
   ];
 
   const events = (data.events?.items ?? []).slice(0, 5);
@@ -257,33 +264,7 @@ export function Overview({ t, health, onNavigate, onSelectDevice, isSystemAdmin,
     </div>
   </div>;
 
-  const bannerWarning = noGroup || !healthy || Boolean(error) || attention.length > 0;
-  const headline = noGroup ? t('No device group assigned')
-    : !healthy ? serverStatus
-      : attention.length ? t('{count} items need attention', { count: attention.length })
-        : noDevices || error ? serverStatus
-          : isSystemAdmin ? t('All systems operational') : t('Your group is up to date');
-  const detail = noGroup ? t('Ask a System Administrator to add this account to a device group.')
-    : !healthy ? t('Some server features may be unavailable.')
-      : attention.length ? t('Review the items below before they affect recordings or AI access.')
-        : noDevices ? t('No devices yet')
-          : error ? t('Overview data could not be loaded.')
-            : isSystemAdmin ? t('Devices, synchronization and AI access are ready.')
-              : isGroupAdmin ? t('Your group devices and recordings are ready.')
-                : t('A read-only view of devices and recordings in your group.');
-
   return <div className="overview-page" aria-busy={loading}>
-    <section className={`overview-banner ${bannerWarning ? 'has-attention' : 'is-clear'}`}>
-      <div className="overview-banner-main">
-        <span className={`health-dot ${healthy && !noGroup ? 'health-ready' : health === 'draining' ? 'health-draining' : ''}`}/>
-        <div><strong>{headline}</strong><p>{detail}</p></div>
-      </div>
-      <div className="overview-banner-actions">
-        <span className="overview-updated">{updatedAt ? t('Updated {time}', { time: time(updatedAt, locale) }) : t('Loading…')}</span>
-        <Button kind="ghost" icon="refresh" disabled={loading} onClick={() => setRefresh((value) => value + 1)}>{t('Refresh')}</Button>
-        {canProvision && !noGroup ? <Button data-add-device-trigger icon="provision" onClick={() => onNavigate('provision')}>{t('Add device')}</Button> : null}
-      </div>
-    </section>
 
     {noGroup ? <section className="overview-card overview-no-group">
       <header className="overview-card-header"><div><p className="eyebrow">{t('Account setup')}</p><h2>{t('No device group assigned')}</h2><p>{t('This account can sign in, but it has no devices or recordings to show until a System Administrator adds it to a group.')}</p></div></header>
@@ -304,9 +285,11 @@ export function Overview({ t, health, onNavigate, onSelectDevice, isSystemAdmin,
           <section className="overview-card">
             <header className="overview-card-header"><div><h2>{t('Needs attention')}</h2><p>{t('Items that can block synchronization or AI access.')}</p></div>{attention.length ? <span className="overview-count">{attention.length}</span> : null}</header>
             <div className="overview-card-body">
+              {muteError ? <div className="inline-alert inline-alert-error" role="alert"><p>{t(errorCopy(muteError))}</p></div> : null}
               {attention.length ? <div className="overview-attention-list">{attention.map((item) => <div className={`overview-attention-row is-${item.tone}`} key={item.key}>
                 <span className="overview-attention-icon"><Icon name={item.icon} size={16}/></span>
                 <div><strong>{item.title}</strong><p>{item.detail}</p></div>
+                {item.deviceIds?.length ? <Button kind="ghost" disabled={mutingAttention} onClick={() => void muteDevices(item.deviceIds ?? [])}>{t(mutingAttention ? 'Muting…' : 'Mute')}</Button> : null}
                 <Button kind="ghost" onClick={() => onNavigate(item.target, item.recordingStatus ? { recordingStatus: item.recordingStatus } : undefined)}>{item.action}</Button>
               </div>)}</div> : <div className="overview-clear"><span><Icon name="check" size={18}/></span><div><strong>{t('All clear')}</strong><p>{t('No actionable offline devices, failed syncs, or open alerts.')}</p></div></div>}
             </div>

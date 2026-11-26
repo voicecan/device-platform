@@ -11,17 +11,17 @@ export const devicePageLabels: Record<DevicePage, string> = {
   diagnostics: 'Connection diagnostics',
   firmware: 'Firmware upgrade',
 };
-export const aiPages = ['open-platform', 'online-api', 'connection-management'] as const satisfies readonly View[];
+// The WhatsApp automation example keeps its route but is no longer a top-level tab:
+// it is a demonstration of the REST API, linked from Agent Access.
+export const aiPages = ['open-platform', 'connection-management'] as const satisfies readonly View[];
 export type AiPage = typeof aiPages[number];
 export const aiPageLabels: Record<AiPage, string> = {
-  'open-platform': 'MCP',
-  'online-api': 'Online API',
-  'connection-management': 'Custom links',
+  'open-platform': 'Agent Access',
+  'connection-management': 'Advanced',
 };
 
 export function readAiPage(params: URLSearchParams): AiPage | undefined {
   const view = params.get('view');
-  if (view === 'open-platform' && params.get('ai_path') === 'automation') return 'online-api';
   return aiPages.find((candidate) => candidate === view);
 }
 

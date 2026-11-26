@@ -1,4 +1,5 @@
 import { displayDemoName } from './resource-labels.js';
+import { decodeBase64Url } from './base64.js';
 import { errorCopy, LocaleContext } from './i18n.js';
 import { connectionReading, connectionReport, type ConnectionReading } from './connection-reading.js';
 import { advanceConnection, connectionAdvice, connectionErrorCode, stageLabels, type ConnectionEvent, type ConnectionStage } from './connection-diagnostics.js';
@@ -6,6 +7,7 @@ import { connectDeviceNetwork, type WifiSettings } from './connect-device-networ
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { connectBoundDevice, type BluetoothDeviceHandle, type BoundDeviceMaintenance, type DeviceControl } from '@voicecan/device-connect-web';
 import { api, apiBinary, errorMessage } from './api.js';
+import { formatBytes, formatSpeed } from './format.js';
 import { randomUuidV4 } from './random.js';
 import { recordingModeControl, recordingPrimaryControl, recordingResultMessage, recordingSegmentDurationSupported, recordingSegmentLabel, recordingSegmentOptions, waitForRecordingCommand, type RecordingControlCommand } from './recording-control.js';
 import { DEFAULT_AUTO_SHUTDOWN_INTERVAL, DEFAULT_RECORDING_SEGMENT_MINUTES, isAutoShutdownInterval, readDeviceControlPreferences, saveDeviceControlPreferences } from './device-control-preferences.js';
@@ -65,22 +67,6 @@ type OtaProgress = { active: boolean; command_id: string | null; version: string
 type DeviceStatusWorkspace = { device: DeviceRow; status: DeviceStatusSnapshot | null; auto_shutdown: { interval: string; updated_at: string | null } | null; refresh_available: boolean; polling_interval_seconds: number };
 type BleSessionGrant = { device_id: string; serial_number: string; device_token: string; ble_service_uuid: string };
 type FirmwareWorkspace = { device: DeviceRow; firmware: { id: string | number; version: string; hw_version: string; release_channel: 'production' | 'developer'; source: 'uploaded' | 'official'; release_notes: string; package_size: number; checksum: string; crc16: number; max_ble_chunk: number; is_required: boolean; published_at: string | null; up_to_date: boolean } };
-
-function decodeBase64Url(value: string): Uint8Array {
-  const normalized = value.replace(/-/g, '+').replace(/_/g, '/'); const binary = atob(normalized + '='.repeat((4 - normalized.length % 4) % 4));
-  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
-}
-
-function formatBytes(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB']; let size = value; let unit = 0;
-  while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit += 1; }
-  return `${size >= 10 || unit === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[unit]}`;
-}
-
-function formatSpeed(value: number | null | undefined): string {
-  return value === null || value === undefined || !Number.isFinite(value) || value <= 0 ? '—' : `${formatBytes(value)}/s`;
-}
 
 function percentage(value: number | null | undefined): number | null {
   return value === null || value === undefined || !Number.isFinite(value) ? null : Math.max(0, Math.min(100, value));

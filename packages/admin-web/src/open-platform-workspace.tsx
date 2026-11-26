@@ -1,11 +1,11 @@
 import { displayDemoName } from './resource-labels.js';
 import { useContext, useEffect, useState } from 'react';
-import { api } from './api.js';
+import { api, errorMessage } from './api.js';
+import { errorCopy } from './i18n.js';
 import { Button, collectionOf, DataTable, Field, FlowHeader, Icon, ResourcePicker } from './ui.js';
 import type { Translate } from './ui.js';
 import { McpQuickStart } from './mcp-quick-start.js';
 import { LocaleContext } from './i18n.js';
-import { RecordingAutomation } from './recording-automation.js';
 import { canReadRecording, recordingTitle, type RecordingEntry } from './recording-entry.js';
 import { readRecordingFilters, recordingWorkspaceLink } from './recording-query.js';
 
@@ -37,6 +37,65 @@ function MultiChoicePicker({ legend, hint, options, selected, setSelected, t }: 
 
 function ScopePicker({ catalog, scopes, setScopes, t, allowedScopes }: { catalog: Catalog | undefined; scopes: string[]; setScopes: (scopes: string[]) => void; t: Translate; allowedScopes?: readonly string[] }) {
   return <fieldset className="scope-picker field-wide"><legend>{t('Permissions')}</legend><p>{t('Permissions are loaded from the server catalog and shared by REST and MCP.')}</p><div>{catalog?.permissions.map((permission) => { const allowed = allowedScopes === undefined || allowedScopes.includes(permission.code); return <label key={permission.code}><input type="checkbox" checked={allowed && scopes.includes(permission.code)} disabled={!allowed} onChange={() => setScopes(scopes.includes(permission.code) ? scopes.filter((scope) => scope !== permission.code) : [...scopes, permission.code])}/><span><code>{permission.code}</code><small>{t(permission.description)} · <span className="scope-meta">{t(permission.risk)}</span>{allowed ? null : <> · <span className="scope-meta">{t('Not enabled for this Application')}</span></>}</small></span></label>; })}</div></fieldset>;
+}
+
+type UsageBucket = { channel: string; bucket_start: string; request_count: number; error_count: number; rate_limited_count: number; download_grant_count: number; download_consume_count: number; sync_command_count: number };
+type UsageSummary = { request_count: number | null; error_count: number | null; average_duration_ms: number | null };
+type AuditRow = { id: string; actor_id: string | null; action: string; result: string; reason: string | null; created_at: string };
+
+function UsagePanel({ id, t }: { id: string; t: Translate }) {
+  const locale = useContext(LocaleContext);
+  const [usage, setUsage] = useState<{ summary_24h: UsageSummary; buckets: UsageBucket[] }>();
+  const [audit, setAudit] = useState<AuditRow[]>([]);
+  const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [message, setMessage] = useState('');
+  useEffect(() => {
+    if (!id) return;
+    let active = true;
+    setState('loading'); setMessage('');
+    Promise.all([
+      api<{ summary_24h: UsageSummary; buckets: UsageBucket[] }>(`/open-platform/applications/${encodeURIComponent(id)}/usage`),
+      api<AuditRow[]>(`/open-platform/applications/${encodeURIComponent(id)}/audit`),
+    ]).then(([usageValue, auditValue]) => {
+      if (!active) return;
+      setUsage({ summary_24h: usageValue.summary_24h, buckets: usageValue.buckets.slice(0, 24) });
+      setAudit(auditValue.slice(0, 50));
+      setState('ready');
+    }, (cause) => { if (active) { setState('error'); setMessage(errorMessage(cause)); } });
+    return () => { active = false; };
+  }, [id]);
+  if (state === 'loading') return <div className="loading-panel field-wide" role="status"><span className="spinner"/><span>{t('Loading…')}</span></div>;
+  if (state === 'error') return <div className="field-wide"><div className="inline-alert inline-alert-error" role="alert"><p>{t(errorCopy(message))}</p></div></div>;
+  const summary = usage?.summary_24h;
+  const buckets = (usage?.buckets ?? []).filter((bucket) => bucket.request_count > 0);
+  const number = (value: number | null | undefined): string => String(value ?? 0);
+  return <>
+    <dl className="detail-grid field-wide">
+      <div><dt>{t('Requests (24h)')}</dt><dd><strong>{number(summary?.request_count)}</strong></dd></div>
+      <div><dt>{t('Errors (24h)')}</dt><dd><strong>{number(summary?.error_count)}</strong></dd></div>
+      <div><dt>{t('Average duration')}</dt><dd><strong>{summary?.average_duration_ms === null || summary?.average_duration_ms === undefined ? '—' : `${Math.round(summary.average_duration_ms)} ms`}</strong></dd></div>
+    </dl>
+    <div className="field-wide"><h3>{t('Hourly usage')}</h3>
+      <DataTable t={t} data={buckets.map((bucket) => ({
+        Hour: new Date(bucket.bucket_start).toLocaleString(locale),
+        Channel: bucket.channel,
+        Requests: bucket.request_count,
+        Errors: bucket.error_count,
+        'Rate limited': bucket.rate_limited_count,
+        'Download grants': bucket.download_grant_count,
+        'Sync commands': bucket.sync_command_count,
+      }))} emptyMessage={t('No requests recorded for this application yet.')} pageSize={8}/>
+    </div>
+    <div className="field-wide"><h3>{t('Recent activity')}</h3>
+      <DataTable t={t} data={audit.map((row) => ({
+        Time: new Date(row.created_at).toLocaleString(locale),
+        Action: t(row.action),
+        Actor: row.actor_id ?? '—',
+        Result: row.result,
+        Reason: row.reason ?? '—',
+      }))} emptyMessage={t('No audit entries for this application yet.')} pageSize={8}/>
+    </div>
+  </>;
 }
 
 function ApplicationSelector({ value, onChange, t }: { value: string; onChange: (value: string) => void; t: Translate }) {
@@ -84,12 +143,6 @@ export function OpenPlatformWorkspace({ t, canConfigure }: { t: Translate; canCo
   </div>;
 }
 
-export function OnlineApiPage({ t, canConfigure }: { t: Translate; canConfigure: boolean }) {
-  return <div id="recording-automation" className="application-workspace ai-workspace">
-    <header className="ai-page-heading"><h1>{t('Online API')}</h1></header>
-    <RecordingAutomation t={t} canConfigure={canConfigure}/>
-  </div>;
-}
 
 export function AdvancedApplicationWorkspace({ t, run, initialTab, initialGroupId, readOnly = false }: { t: Translate; run: Runner; initialTab: (typeof tabs)[number]; initialGroupId: string; readOnly?: boolean }) {
   const [tab, setTab] = useState<(typeof tabs)[number]>(initialTab);
@@ -195,7 +248,7 @@ export function AdvancedApplicationWorkspace({ t, run, initialTab, initialGroupI
         <div className="form-actions"><Button kind="secondary" disabled={!webhookId || !reason.trim()} onClick={() => void run(async () => { const updated = await api(`/open-platform/applications/${encodeURIComponent(applicationId)}/webhooks/${encodeURIComponent(webhookId)}`, { method: 'PATCH', body: JSON.stringify({ event_types: webhookEventTypes, device_ids: webhookDeviceIds, attributes: webhookAttributes.map(Number), reason: reason.trim() }) }); await loadDetail(); return updated; })}>{t('Save filter')}</Button><Button kind="secondary" disabled={!webhookId || !reason.trim()} onClick={() => void run(() => api(`/open-platform/applications/${encodeURIComponent(applicationId)}/webhooks/${encodeURIComponent(webhookId)}/test`, { method: 'POST', body: JSON.stringify({ reason: reason.trim() }) }))}>{t('Send test')}</Button><Button readOnlySafe kind="secondary" disabled={!webhookId} onClick={() => void run(() => api(`/open-platform/applications/${encodeURIComponent(applicationId)}/webhooks/${encodeURIComponent(webhookId)}/deliveries`))}>{t('Inspect deliveries')}</Button><Button kind="secondary" disabled={!webhookDeliveryId || !reason.trim()} onClick={() => void run(() => api(`/open-platform/applications/${encodeURIComponent(applicationId)}/webhook-deliveries/${encodeURIComponent(webhookDeliveryId)}/replay`, { method: 'POST', body: JSON.stringify({ reason: reason.trim() }) }))}>{t('Replay delivery')}</Button><Button kind="secondary" disabled={!webhookId} onClick={() => void run(async () => { const preview = await api<{ resource_version: string; confirmation_token: string }>(`/open-platform/applications/${encodeURIComponent(applicationId)}/webhooks/${encodeURIComponent(webhookId)}/backfill-preview`, { method: 'POST', body: JSON.stringify({ ...(backfillFrom ? { from_created_at: backfillFrom } : {}), ...(backfillTo ? { to_created_at: backfillTo } : {}), event_types: webhookEventTypes }) }); setBackfillPreview(preview); return preview; })}>{t('Preview backfill')}</Button><Button kind="secondary" disabled={!backfillPreview || !reason.trim()} onClick={() => void run(() => api(`/open-platform/applications/${encodeURIComponent(applicationId)}/webhooks/${encodeURIComponent(webhookId)}/backfill`, { method: 'POST', body: JSON.stringify({ ...(backfillFrom ? { from_created_at: backfillFrom } : {}), ...(backfillTo ? { to_created_at: backfillTo } : {}), event_types: webhookEventTypes, resource_version: backfillPreview?.resource_version, confirmation_token: backfillPreview?.confirmation_token, reason: reason.trim() }) }))}>{t('Confirm backfill')}</Button><Button kind="secondary" disabled={!webhookId || !reason.trim()} onClick={() => void run(async () => { const updated = await api('/open-platform/applications/' + encodeURIComponent(applicationId) + '/webhooks/' + encodeURIComponent(webhookId) + '/rotate-secret', { method: 'POST', body: JSON.stringify({ reason: reason.trim() }) }); await loadDetail(); return updated; })}>{t('Rotate secret')}</Button><Button kind="danger" disabled={!webhookId || !reason.trim()} onClick={() => void run(async () => { const disabled = await api('/open-platform/applications/' + encodeURIComponent(applicationId) + '/webhooks/' + encodeURIComponent(webhookId), { method: 'DELETE', body: JSON.stringify({ reason: reason.trim() }) }); await loadDetail(); return disabled; })}>{t('Disable endpoint')}</Button></div>
         <div className="field-wide"><DataTable data={detail.webhooks} t={t}/></div>
       </> : null}
-      {tab === 'Usage and audit' && detail ? <><div className="form-actions"><Button readOnlySafe onClick={() => void run(() => api(`/open-platform/applications/${encodeURIComponent(applicationId)}/usage`))}>{t('Load usage')}</Button><Button readOnlySafe kind="secondary" onClick={() => void run(() => api(`/open-platform/applications/${encodeURIComponent(applicationId)}/audit`))}>{t('Load audit')}</Button></div></> : null}
+      {tab === 'Usage and audit' && detail ? <div className="field-wide usage-audit"><UsagePanel id={applicationId} t={t}/></div> : null}
       {tab !== 'Create application' && !applicationId ? <div className="impact-note field-wide"><strong>{t('Select an Application')}</strong><p>{t('Choose an Application to manage its complete control-plane configuration.')}</p></div> : null}
     </form></div>
   </div>;

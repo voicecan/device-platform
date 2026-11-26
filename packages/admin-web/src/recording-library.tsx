@@ -4,7 +4,7 @@ import { ApiError } from './api-error.js';
 import { displayDemoName } from './resource-labels.js';
 import { LocalizedDateInput } from './localized-date-input.js';
 import { errorCopy, type Locale } from './i18n.js';
-import { canReadDurationFromHeader, reportedDuration, useRecordingDurations } from './recording-duration.js';
+import { reportedDuration, useRecordingDurations } from './recording-duration.js';
 import { canReadRecording, formatRecordingDuration, formatRecordingSize, playableFormat, recordingStatus, recordingStatusLabel, recordingTitle, type RecordingEntry, type RecordingPage, type RecordingStatus } from './recording-entry.js';
 import { RecordingFileDialog, type FileDialogView } from './recording-file-dialog.js';
 import { RecordingPlayer, useRecordingPlayer } from './recording-player.js';
@@ -67,10 +67,12 @@ function RecordingFilterBar({ filters, setFilters, devices, scoped, locale, t }:
   </div>;
 }
 
-export function RecordingLibrary({ t, canSync = true, locale, deviceId, actions, syncToggle, refreshVersion, onDelete, onSyncSelected, selectionDisabled }: {
+export function RecordingLibrary({ t, canSync = true, locale, deviceId, actions, syncToggle, refreshVersion, onDelete, onSyncSelected, selectionDisabled, onOpenDevice }: {
   t: Translate; canSync?: boolean; locale: Locale; deviceId?: string; actions?: ReactNode; syncToggle?: ReactNode;
   refreshVersion?: string; onDelete?: ((file: RecordingEntry) => void) | undefined;
   onSyncSelected?: ((ids: string[]) => Promise<void>) | undefined; selectionDisabled?: boolean;
+  /** Opens the device a recording came from; omitted when the list is already device-scoped. */
+  onOpenDevice?: ((deviceId: string) => void) | undefined;
 }) {
   const [filters, setFilters] = useState(() => {
     const initial = readRecordingFilters(new URLSearchParams(location.search));
@@ -92,6 +94,11 @@ export function RecordingLibrary({ t, canSync = true, locale, deviceId, actions,
   const [notice, setNotice] = useState('');
   const [actionError, setActionError] = useState('');
   const [dialog, setDialog] = useState<{ file: RecordingEntry; view: FileDialogView }>();
+  // Lists without an owner dialog (the global recording list) delete right here.
+  const [deleteTarget, setDeleteTarget] = useState<RecordingEntry>();
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleteError, setDeleteError] = useState('');
+  const [deleting, setDeleting] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
   const player = useRecordingPlayer();
   const invalidDates = Boolean(filters.after && filters.before && filters.after > filters.before);
@@ -273,7 +280,6 @@ export function RecordingLibrary({ t, canSync = true, locale, deviceId, actions,
       : undefined);
   }
 
-  const showDuration = data?.items.some((file) => durationFor(file) || canReadDurationFromHeader(file));
   // Filters narrow the list to what the operator can act on, so selection only
   // applies while the filter bar is active; otherwise the whole inventory syncs.
   const selectable = Boolean(onSyncSelected) && (filtered || !actions);
@@ -291,6 +297,26 @@ export function RecordingLibrary({ t, canSync = true, locale, deviceId, actions,
           }}><Icon name="arrow" size={16}/></Button>
       </nav>
     : null;
+
+  async function confirmDelete(): Promise<void> {
+    const file = deleteTarget;
+    const reason = deleteReason.trim();
+    if (!file || !reason) return;
+    setDeleting(true);
+    setDeleteError('');
+    try {
+      const preview = await api<{ resource_version: string; confirmation_token: string }>(`/files/${encodeURIComponent(file.id)}/deletion-preview`, { method: 'POST', body: '{}' });
+      await api(`/files/${encodeURIComponent(file.id)}`, { method: 'DELETE', body: JSON.stringify({ reason, resource_version: preview.resource_version, confirmation_token: preview.confirmation_token }) });
+      setDeleteTarget(undefined);
+      setDeleteReason('');
+      setNotice('Recording object deleted. The original on the device was not deleted.');
+      setRefresh((value) => value + 1);
+    } catch (cause) {
+      setDeleteError(errorMessage(cause));
+    } finally {
+      setDeleting(false);
+    }
+  }
 
   return <div className="recording-workspace">
     <header className="recording-page-heading">
@@ -329,11 +355,16 @@ export function RecordingLibrary({ t, canSync = true, locale, deviceId, actions,
         : notice ? <Toast message={t(notice)} tone="success" onDismiss={() => setNotice('')}/> : null}
       {!invalidDates && data?.items.length ? <>
         <div className="fleet-table-wrap">
-          <table className={`data-table recording-table${deviceId ? ' is-device-scoped' : ''}`}>
-            {deviceId ? <colgroup><col className="recording-col-session"/><col className="recording-col-time"/><col className="recording-col-time"/><col className="recording-col-size"/><col className="recording-col-duration"/><col className="recording-col-status"/><col className="recording-col-actions"/></colgroup> : null}
+          <table className="data-table recording-table is-device-scoped">
+            <colgroup>
+              {!deviceId ? <col className="recording-col-device"/> : null}
+              <col className="recording-col-session"/><col className="recording-col-time"/><col className="recording-col-time"/>
+              <col className="recording-col-size"/><col className="recording-col-duration"/>
+              <col className="recording-col-status"/><col className="recording-col-actions"/>
+            </colgroup>
             <thead><tr>{(deviceId
               ? ['Session', 'Created time', 'Synced time', 'Size', 'Duration', 'Status', 'Actions']
-              : ['Recording file', ...(showDuration ? ['Duration'] : []), 'Format and size', ...(!deviceId ? ['Source device'] : []), 'Sync status', 'Actions']).map((name) => <th key={name} scope="col">{t(name)}</th>)}</tr></thead>
+              : ['Device', 'Session', 'Created time', 'Synced time', 'Size', 'Duration', 'Status', 'Actions']).map((name) => <th key={name} scope="col">{t(name)}</th>)}</tr></thead>
             <tbody>{data.items.map((file) => {
               const format = playableFormat(file);
               const available = canReadRecording(file);
@@ -344,7 +375,11 @@ export function RecordingLibrary({ t, canSync = true, locale, deviceId, actions,
               const duration = durationFor(file);
               const open = (view: FileDialogView) => setDialog({ file, view });
               return <tr key={file.id} className={playingId === file.id ? 'recording-row-selected' : undefined}>
-                {deviceId ? <>
+                {!deviceId ? <td data-label={t('Device')} className="recording-source-cell">
+                  {onOpenDevice && file.device_id
+                    ? <button type="button" className="recording-source-link" title={t('Open this device')} onClick={() => onOpenDevice(file.device_id)}>{deviceLabel(file)}</button>
+                    : <span title={deviceLabel(file)}>{deviceLabel(file)}</span>}
+                </td> : null}
                 <td data-label={t('Session')} className="recording-session-cell">
                   <div className="recording-select-row">
                   {selectable && file.status === 'pending' ? <input type="checkbox"
@@ -369,49 +404,13 @@ export function RecordingLibrary({ t, canSync = true, locale, deviceId, actions,
                     {format ? <IconButton size={15} icon={active ? 'pause' : 'play'} label={t(active ? 'Pause' : 'Play')} readOnlySafe onClick={() => player.play({ id: file.id, format, label: title })}/> : null}
                     <IconButton size={15} icon="download" label={t('Download')} readOnlySafe onClick={() => open('download')}/>
                     <IconButton size={15} icon="pulse" label={t('Analyze')} onClick={() => open('analysis')}/>
-                    {onDelete ? <IconButton size={15} icon="trash" label={t('Delete')} danger onClick={() => onDelete(file)}/> : null}
+                    {onDelete
+                      ? <IconButton size={15} icon="trash" label={t('Delete')} danger onClick={() => onDelete(file)}/>
+                      : <IconButton size={15} icon="trash" label={t('Delete')} danger onClick={() => { setDeleteTarget(file); setDeleteReason(''); setDeleteError(''); }}/>}
                   </div> : file.status === 'failed' && canSync
                     ? <IconButton size={15} icon="refresh" label={t('Retry sync')} disabled={Boolean(retrying)} onClick={() => void retrySync(file.id)}/>
                     : <span className="recording-action-note" title={t(statusNotes[file.status] ?? 'This recording is no longer available.')}>—</span>}
                 </td>
-                </> : <>
-                <td data-label={t('Recording file')} className="recording-file-cell">
-                  <div className="recording-select-row">
-                  {selectable && file.status === 'pending' ? <input type="checkbox"
-                    aria-label={t('Select recording {recording}', { recording: title })}
-                    checked={selection.has(file.id)} disabled={submittingSelection || (!selection.has(file.id) && selection.size >= 500)}
-                    onChange={() => toggleSelection(file.id)}/> : null}
-                  <button type="button" className="recording-file-title" onClick={() => open('details')}>
-                    <Icon name="file" size={17}/><time dateTime={stamp?.iso} title={sessionTimestampTitle(file.session_id, locale)}>{title}</time>
-                  </button>
-                  </div>
-                  {duplicate ? <small className="recording-reference">#{file.id.slice(-8)}</small> : null}
-                </td>
-                {showDuration ? <td data-label={t('Duration')} className="recording-numeric">
-                  {formatRecordingDuration(duration)}
-                </td> : null}
-                <td data-label={t('Format and size')}>
-                  <span className="recording-format">{file.media?.container?.toUpperCase() || (format ? format.toUpperCase() : t('Format unknown'))}</span>
-                  <small className="recording-reference">{file.actual_size === null
-                    ? t('Estimated {size}', { size: formatRecordingSize(file.expected_size) })
-                    : formatRecordingSize(file.actual_size)}</small>
-                </td>
-                {!deviceId ? <td data-label={t('Source device')} className="recording-source-cell">{deviceLabel(file)}</td> : null}
-                <td data-label={t('Sync status')}>
-                  <span className={`status-pill status-${recordingStatus(file.status)}`} title={statusNotes[file.status] ? t(statusNotes[file.status]!) : undefined}>{t(recordingStatusLabel(recordingStatus(file.status)))}</span>
-                </td>
-                <td data-label={t('Actions')}>
-                  {available ? <div className="recording-row-actions">
-                    {format ? <Button type="button" readOnlySafe kind="secondary" icon={active ? 'pause' : 'play'} onClick={() => player.play({ id: file.id, format, label: title })}>{t(active ? 'Pause' : 'Play')}</Button> : null}
-                    <Button type="button" readOnlySafe kind="ghost" onClick={() => open('download')}>{t('Download')} <span aria-hidden="true">▾</span></Button>
-                    <Button type="button" readOnlySafe kind="ghost" onClick={() => open('analysis')}>{t('Analyze')}</Button>
-                    {onDelete ? <Button type="button" kind="ghost" icon="trash" onClick={() => onDelete(file)}>{t('Delete')}</Button> : null}
-                    {!format ? <small className="recording-action-note">{t('Preview unavailable for this format.')}</small> : null}
-                  </div> : file.status === 'failed' && canSync ?
-                    <Button type="button" kind="secondary" disabled={Boolean(retrying)} onClick={() => void retrySync(file.id)}>{t(retrying === file.id ? 'Retrying…' : 'Retry sync')}</Button> :
-                    <span className="recording-action-note">{t(statusNotes[file.status] ?? 'This recording is no longer available.')}</span>}
-                </td>
-                </>}
               </tr>;
             })}</tbody>
           </table>
@@ -425,6 +424,19 @@ export function RecordingLibrary({ t, canSync = true, locale, deviceId, actions,
       </div> : null}
     </section>
     <RecordingPlayer player={player} t={t}/>
+    {deleteTarget ? <div className="secret-dialog-backdrop"><section className="secret-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-recording-title">
+      <header><span className="secret-dialog-icon"><Icon name="trash" size={22}/></span><div>
+        <p className="eyebrow">{t('Recording file')}</p>
+        <h2 id="delete-recording-title">{t('Delete synchronized recording')}</h2>
+        <p>{t('The recording object will be deleted from the server. The original file on the device is not deleted.')}</p>
+      </div></header>
+      <Field id="recording-delete-reason" label={t('Reason for deletion')} value={deleteReason} onChange={setDeleteReason} maxLength={256}/>
+      {deleteError ? <p role="alert" className="inline-alert inline-alert-error">{t(errorCopy(deleteError))}</p> : null}
+      <div className="form-actions">
+        <Button kind="secondary" disabled={deleting} onClick={() => setDeleteTarget(undefined)}>{t('Cancel')}</Button>
+        <Button kind="danger" disabled={deleting || !deleteReason.trim()} onClick={() => void confirmDelete()}>{t(deleting ? 'Deleting…' : 'Delete')}</Button>
+      </div>
+    </section></div> : null}
     {dialog ? <RecordingFileDialog key={dialog.file.id + ':' + dialog.view} file={dialog.file} view={dialog.view} locale={locale} t={t} device={deviceLabel(dialog.file)}
       duration={durationFor(dialog.file)}
       connectHref={recordingWorkspaceLink('open-platform', { ...filters, device: dialog.file.device_id }, dialog.file.id)} close={closeDialog}/> : null}

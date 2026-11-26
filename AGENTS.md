@@ -21,3 +21,7 @@ npm test
 npm run migrate
 npm run dev
 ```
+
+`npm run build` is the only correct build: a bare `tsc -b` overwrites the Vite
+bundle that `/sdk/device-ui.js` serves with unbundled ESM, which the renderer
+check in the server tests catches.

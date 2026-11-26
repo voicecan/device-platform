@@ -6,13 +6,52 @@ import { recordingTask, recordingVerificationTask } from './recording-task.js';
 import { displayDemoName } from './resource-labels.js';
 import { Button, Field, Select, type Translate } from './ui.js';
 
-export const primaryAiClients = ['codex', 'claude_code', 'claude', 'deepseek_harness'] as const;
-export const otherAiClients = ['workbuddy', 'openclaw', 'generic'] as const;
-export type AiClient = typeof primaryAiClients[number] | typeof otherAiClients[number];
-export const aiClientNames: Record<AiClient, string> = {
-  codex: 'Codex', claude_code: 'Claude Code', claude: 'Claude Desktop', deepseek_harness: 'DeepSeek Harness',
-  workbuddy: 'WorkBuddy', openclaw: 'OpenClaw', generic: 'Other MCP client',
+/**
+ * Every agent is a local client — a desktop app, a CLI, or a cloud service with
+ * an installed client — so "where the agent runs" is not a question the operator
+ * has to answer. What differs is only how much reach the server needs:
+ *
+ *   stdio : the client runs the server handshake on this computer
+ *   http  : the client fetches an MCP address (loopback, LAN, or public HTTPS)
+ *   both  : prefer stdio on this computer, fall back to an address when public
+ */
+export type AiClientTransport = 'stdio' | 'http' | 'both';
+
+export const aiClientOrder = [
+  'codex', 'dots', 'grok',
+  'claude', 'claude_duet', 'muse',
+  'hermes', 'openclaw', 'workbuddy',
+  'deepseek_harness', 'qwen_work',
+] as const;
+export type BuiltInAiClient = typeof aiClientOrder[number];
+
+/** Clients without a dedicated card; they accept either transport. */
+export const otherAiClients = ['generic'] as const;
+export type AiClient = BuiltInAiClient | typeof otherAiClients[number];
+
+export const aiClientCatalog: Record<BuiltInAiClient, { name: string; transport: AiClientTransport }> = {
+  codex: { name: 'Codex', transport: 'both' },
+  dots: { name: 'Dots', transport: 'http' },
+  grok: { name: 'Grok Bot', transport: 'http' },
+  claude: { name: 'Claude Desktop', transport: 'both' },
+  claude_duet: { name: 'Claude Duet', transport: 'http' },
+  muse: { name: 'Muse', transport: 'http' },
+  hermes: { name: 'Hermes', transport: 'both' },
+  openclaw: { name: 'OpenClaw', transport: 'both' },
+  workbuddy: { name: 'WorkBuddy', transport: 'both' },
+  deepseek_harness: { name: 'DeepSeek Harness', transport: 'stdio' },
+  qwen_work: { name: 'QwenWork', transport: 'http' },
 };
+
+export const aiClientNames: Record<AiClient, string> = {
+  ...Object.fromEntries(aiClientOrder.map((id) => [id, aiClientCatalog[id].name])) as Record<BuiltInAiClient, string>,
+  generic: 'Other MCP client',
+};
+
+/** A client that cannot fall back to stdio has to be given an address. */
+export function aiClientTransport(client: AiClient): AiClientTransport {
+  return client === 'generic' ? 'both' : aiClientCatalog[client].transport;
+}
 
 const meetingTask = 'List the discussion points, decisions and explicit action items. Include timestamps.';
 
@@ -102,8 +141,18 @@ export function RecordingTrial({ t, recordingId, serverName, groupId, client }: 
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 const shell = (...parts: string[]) => parts.map(quote).join(' ');
 
+export type AccessPreset = 'metadata' | 'recordings' | 'control';
 export const metadataScopes = ['devices:read', 'recordings:read', 'events:read'];
 export const recordingScopes = [...metadataScopes, 'recordings:download_link:create', 'recordings:download_link:revoke'];
+/** Full device control: adds synchronization and command state. */
+export const controlScopes = [...recordingScopes, 'devices:sync', 'commands:read'];
+
+export function scopesForPreset(preset: AccessPreset): readonly string[] {
+  return preset === 'control' ? controlScopes : preset === 'recordings' ? recordingScopes : metadataScopes;
+}
+
+/** Shared application name: one connection per group, widened on request. */
+export const agentAccessApplicationName = 'Voicecan AI · Agent access';
 
 export function remoteMcpAddress(value: string): string | undefined {
   try {
@@ -116,13 +165,6 @@ export function remoteMcpAddress(value: string): string | undefined {
 export function RemoteToolSetup({ t, client, url, name, scopes, applicationName, copy }: {
   t: Translate; client: AiClient; url: string; name: string; scopes: string[]; applicationName: string; copy: (value: string) => void;
 }) {
-  if (client === 'claude') return <>
-    <p>{t('In Claude Desktop, open Customize → Connectors. Add a custom connector with this MCP address.')}</p>
-    <p>{t('Choose automatic OAuth registration, then sign in and select {application}.', { application: applicationName })}</p>
-    <div className="ai-setup-actions">
-      <Button type="button" kind="secondary" readOnlySafe icon="copy" onClick={() => copy(url)}>{t('Copy server address')}</Button>
-    </div>
-  </>;
   const http = { type: 'http', url };
   const claude = { ...http, oauth: { scopes: scopes.join(' ') } };
   let configuration = JSON.stringify({ mcpServers: { [name]: http } }, null, 2);
@@ -131,18 +173,27 @@ export function RemoteToolSetup({ t, client, url, name, scopes, applicationName,
   if (client === 'codex') {
     configuration = '[mcp_servers.' + name + ']\nurl = ' + JSON.stringify(url) + '\nscopes = ' + JSON.stringify(scopes) + '\n';
     login = shell('codex', 'mcp', 'login', name, '--scopes', scopes.join(','));
-  } else if (client === 'claude_code') {
-    configuration = JSON.stringify({ mcpServers: { [name]: claude } }, null, 2);
-    command = 'claude ' + shell('mcp', 'add-json', '--scope', 'user', name, JSON.stringify(claude));
   } else if (client === 'openclaw') {
     command = shell('openclaw', 'mcp', 'add', name, '--url', url, '--transport', 'streamable-http', '--auth', 'oauth', '--oauth-scope', scopes.join(' '));
     login = shell('openclaw', 'mcp', 'login', name);
   }
 
+  // Cloud agents are configured in the product's own UI: there is no config file
+  // to paste, so the page offers the address and where to register it.
+  if (client === 'claude' || client === 'claude_duet' || client === 'dots') return <>
+    <p>{client === 'dots'
+      ? t('In ChatGPT, open Settings → Connectors, add a custom MCP app with this address, then sign in.')
+      : client === 'claude'
+        ? t('In Claude Desktop, open Customize → Connectors, add a custom connector with this address, then sign in.')
+        : t('In Claude, open Customize → Connectors, add a custom connector with this address, then sign in.')}</p>
+    <p>{t('On the authorization page, select {application}.', { application: applicationName })}</p>
+    <div className="ai-setup-actions">
+      <Button type="button" kind="secondary" readOnlySafe icon="copy" onClick={() => copy(url)}>{t('Copy server address')}</Button>
+    </div>
+  </>;
   return <>
     <p>{t('On the authorization page, select {application}.', { application: applicationName })}</p>
     {client === 'codex' ? <p>{t('Add the server entry to your Codex settings, then run the sign-in command.')}</p> : null}
-    {client === 'claude_code' ? <p>{t('Run the setup command, then open /mcp in Claude Code to authorize.')}</p> : null}
     {client === 'workbuddy' ? <p>{t('In WorkBuddy, open Plugins → MCP Servers → Configure MCP. Merge the entry, save it and follow the sign-in prompt if supported.')}</p> : null}
     {client === 'openclaw' ? <p>{t('Stop the OpenClaw Gateway during setup, then start it again after signing in.')}</p> : null}
     {client === 'generic' ? <p>{t('Use a client that supports remote MCP and browser authorization.')}</p> : null}

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { buildServer } from '../src/app.js';
+import { assertOwnerOnly } from './permission-assertions.js';
 import { loadConfig } from '../src/config.js';
 import { migrate } from '../src/migrate.js';
 
@@ -32,7 +33,7 @@ test('Studio quick setup is local, scoped, secret-free, reusable and refuses rev
   const created = await app.inject({ method: 'POST', url, headers, payload }); assert.equal(created.statusCode, 200, created.body);
   const plan = created.json().data; assert.deepEqual(plan.scopes, ['devices:read', 'recordings:read', 'recordings:download_link:create']); assert.equal(created.body.includes('vcd_app_'), false); assert.equal('secret_ref' in plan, false);
   const folder = join(dataDir, 'studio-connections'), names = await readdir(folder), tokenFile = names.find((name) => name.endsWith('.token'))!;
-  const secret = await readFile(join(folder, tokenFile), 'utf8'); assert.equal((await stat(join(folder, tokenFile))).mode & 0o077, 0);
+  const secret = await readFile(join(folder, tokenFile), 'utf8'); await assertOwnerOnly(join(folder, tokenFile));
   const caps = await app.inject({ url: '/api/v1/capabilities', headers: { authorization: `Bearer ${secret}` } }); assert.equal(caps.statusCode, 200); assert.deepEqual(caps.json().data.scopes.sort(), [...plan.scopes].sort());
   const reused = await app.inject({ method: 'POST', url, headers, payload }); assert.equal(reused.statusCode, 200, reused.body); assert.equal(reused.json().data.credential_id, plan.credential_id); assert.equal(posts, 1);
   await app.inject({ method: 'DELETE', url: `/api/v1/open-platform/applications/${plan.application_id}/credentials/${plan.credential_id}`, headers, payload: { reason: 'Test revocation' } });

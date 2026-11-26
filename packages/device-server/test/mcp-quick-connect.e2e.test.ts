@@ -1,11 +1,12 @@
 import { verifyLocalMcp } from '../src/mcp-local-install.js';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { spawn } from 'node:child_process';
 import { buildServer } from '../src/app.js';
+import { assertOwnerOnly } from './permission-assertions.js';
 import { loadConfig } from '../src/config.js';
 import { migrate } from '../src/migrate.js';
 
@@ -30,7 +31,7 @@ test('quick MCP creates a reusable least-privilege local configuration without e
   assert.deepEqual(plan.scopes, ['devices:read', 'recordings:read', 'events:read']);
   assert.equal(created.body.includes('vcd_app_'), false);
   const secret = (await readFile(plan.secret_ref, 'utf8')).trim();
-  assert.equal((await stat(plan.secret_ref)).mode & 0o077, 0);
+  await assertOwnerOnly(plan.secret_ref);
   const capabilities = await app.inject({ url: '/api/v1/capabilities', headers: { authorization: `Bearer ${secret}` } });
   assert.equal(capabilities.statusCode, 200);
   assert.equal(capabilities.json().data.channel, 'mcp_stdio');
@@ -98,7 +99,10 @@ test('quick MCP creates a reusable least-privilege local configuration without e
   assert.match(harnessPlan.configuration, /transport: stdio/);
   assert.ok(harnessPlan.configuration.includes(JSON.stringify(openclaw.args)));
   assert.equal(harness.body.includes('vcd_app_'), false);
-  assert.equal((await app.inject({ method:'POST', url, headers, payload:{...payload,access:'control',consent:true} })).statusCode,400);
+  assert.equal((await app.inject({ method:'POST', url, headers, payload:{...payload,access:'unknown',consent:true} })).statusCode,400, 'an unsupported access preset is rejected');
+  const controlPreset = await app.inject({ method:'POST', url, headers, payload:{...payload,access:'control',consent:true} });
+  assert.ok([200, 201].includes(controlPreset.statusCode), controlPreset.body);
+  assert.match(String(controlPreset.json().data.server_name), /^[a-z0-9_]{1,44}$/, 'the control preset reuses the recording-access server name');
   const revoked = await app.inject({ method: 'DELETE', url: `/api/v1/open-platform/applications/${plan.application_id}/credentials/${plan.credential_id}`, headers, payload: { reason: 'Test revocation' } });
   assert.equal(revoked.statusCode, 200, revoked.body);
   const noSilentRotation = await app.inject({ method: 'POST', url, headers, payload });

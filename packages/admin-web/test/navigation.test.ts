@@ -4,14 +4,12 @@ import { bindingTaskUrl, deviceListUrl, devicePageUrl, newBindingPathUrl, readAi
 
 const bindingUrl = 'http://127.0.0.1:8787/admin?binding_intent=bind_example&binding_path=app&binding_path_locked=1&view=provision';
 
-test('the old automation link opens Online API and switching AI pages uses canonical URLs', () => {
+test('Agent Access and Advanced are the AI tabs, and the automation demo stays a plain view', () => {
   const legacy = new URL('http://127.0.0.1:8790/admin?view=open-platform&ai_path=automation');
-  assert.equal(readAiPage(legacy.searchParams), 'online-api');
-  const onlineApi = urlForView(legacy.href, 'online-api');
-  assert.equal(onlineApi.search, '?view=online-api');
-  assert.equal(readAiPage(onlineApi.searchParams), 'online-api');
-  assert.equal(readAiPage(urlForView(onlineApi.href, 'connection-management').searchParams), 'connection-management');
-  assert.equal(urlForView(onlineApi.href, 'open-platform').search, '?view=open-platform');
+  // The WhatsApp demo is no longer an AI tab; the legacy parameter is ignored.
+  assert.equal(readAiPage(legacy.searchParams), 'open-platform');
+  assert.equal(readAiPage(urlForView(legacy.href, 'connection-management').searchParams), 'connection-management');
+  assert.equal(urlForView(legacy.href, 'connection-management').search, '?view=connection-management');
 });
 
 test('leaving device binding removes binding-flow query parameters', () => {

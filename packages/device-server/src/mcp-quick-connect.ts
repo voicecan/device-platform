@@ -1,4 +1,5 @@
 import { clientConfiguration, mcpServerName, quickMcpClients, type QuickMcpClient } from './mcp-client-config.js';
+import { classifyDeployment } from './deployment-visibility.js';
 import { installCodexMcp, verifyLocalMcp } from './mcp-local-install.js';
 import { mkdir, readFile, writeFile, access, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -37,6 +38,12 @@ export function registerQuickMcpRoutes(deps: Pick<OpenPlatformDependencies, 'app
         scopes: metadataScopes, mcp_url: endpoint.href,
         remote_applications: remoteApplications,
         server_names: { metadata: mcpServerName(endpoint, 'metadata'), recordings: mcpServerName(endpoint, 'recordings') },
+        // The group the caller belongs to: the page defaults scoped choices to it
+        // even when a System Admin can see every group.
+        own_group_id: context.groupId ?? null,
+        // How far this deployment reaches: a vendor-hosted agent can only call a
+        // server that is reachable from the internet.
+        deployment: { ...classifyDeployment(config.publicBaseUrl, config.deploymentProfile), base_url: config.publicBaseUrl, profile: config.deploymentProfile },
       },
     };
   });
@@ -50,14 +57,18 @@ export function registerQuickMcpRoutes(deps: Pick<OpenPlatformDependencies, 'app
     if (body.install !== undefined && typeof body.install !== 'boolean') throw new OpenPlatformError(400, 'INVALID_REQUEST', 'install must be a boolean');
     if (body.install && (body.client !== 'codex' || !context.isSystemAdmin)) throw new AccessDeniedError();
     const accessLevel = body.access ?? 'metadata';
-    if (accessLevel !== 'metadata' && accessLevel !== 'recordings') throw new OpenPlatformError(400, 'INVALID_REQUEST', 'Choose a supported access level');
-    if (accessLevel === 'recordings' && body.consent !== true) throw new OpenPlatformError(400, 'RECORDING_CONSENT_REQUIRED', 'Confirm access to recording content');
-    const scopes = accessLevel === 'recordings' ? [...metadataScopes, 'recordings:download_link:create', 'recordings:download_link:revoke'] : metadataScopes;
-    const serverName = mcpServerName(mcpEndpoint(), accessLevel);
+    if (accessLevel !== 'metadata' && accessLevel !== 'recordings' && accessLevel !== 'control') throw new OpenPlatformError(400, 'INVALID_REQUEST', 'Choose a supported access level');
+    if (accessLevel !== 'metadata' && body.consent !== true) throw new OpenPlatformError(400, 'RECORDING_CONSENT_REQUIRED', 'Confirm access to recording content');
+    const scopes = accessLevel === 'control'
+      ? [...metadataScopes, 'recordings:download_link:create', 'recordings:download_link:revoke', 'devices:sync', 'commands:read']
+      : accessLevel === 'recordings' ? [...metadataScopes, 'recordings:download_link:create', 'recordings:download_link:revoke'] : metadataScopes;
+    const serverName = mcpServerName(mcpEndpoint(), accessLevel === 'metadata' ? 'metadata' : 'recordings');
     const groupId = body.group_id;
     requireGroupAdmin(context, groupId);
     if (!await db.get('SELECT id FROM user_groups WHERE id=?', [groupId])) throw new AccessDeniedError();
-    const key = tokenHash(`${context.actorId}:${groupId}${accessLevel === 'recordings' ? ':recordings' : ''}`);
+    // One manifest per access level; the metadata and recordings keys stay as they
+    // were so existing installations keep their credential files.
+    const key = tokenHash(accessLevel === 'metadata' ? `${context.actorId}:${groupId}` : `${context.actorId}:${groupId}:${accessLevel}`);
     const dir = resolve(config.dataDir, 'mcp-connections');
     const manifest = resolve(dir, `${key}.json`);
     const create = async (): Promise<LocalPlan> => {
@@ -74,7 +85,7 @@ export function registerQuickMcpRoutes(deps: Pick<OpenPlatformDependencies, 'app
         return plan;
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
       await mkdir(dir, { recursive: true, mode: 0o700 });
-      const application = await service.createApplication(context, { group_id: groupId, name: accessLevel === 'recordings' ? 'AI recording access' : 'Quick MCP', description: accessLevel === 'recordings' ? 'Explicit local recording content access; no device control' : 'Read-only local AI connection', channels: ['mcp_stdio'], permissions: scopes, environment: 'development' });
+      const application = await service.createApplication(context, { group_id: groupId, name: accessLevel === 'control' ? 'AI device control' : accessLevel === 'recordings' ? 'AI recording access' : 'Quick MCP', description: accessLevel === 'metadata' ? 'Metadata reader' : accessLevel === 'recordings' ? 'Explicit local recording content access; no device control' : 'Read-only local AI connection', channels: ['mcp_stdio'], permissions: scopes, environment: 'development' });
       await audit(request, context, 'open_platform.application_created', 'open_platform_application', String(application.id), groupId, 'Quick MCP setup');
       const credential = await service.createCredential(context, String(application.id), { kind: 'mcp_stdio_token', name: 'Quick MCP', scopes, allowed_ip_cidrs: ['127.0.0.1/32', '::1/128'], reason: 'Quick MCP setup' });
       const secretRef = resolve(dir, `${String(credential.id)}.token`);

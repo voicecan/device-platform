@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Fragment } from 'react';
+import { formatBytes } from './format.js';
 import type { ReactNode } from 'react';
 import { api, errorMessage } from './api.js';
 import { errorCopy, LocaleContext, translate, type Locale } from './i18n.js';
@@ -94,28 +95,64 @@ export function Toast({ message, tone = 'success', durationMs = 3000, onDismiss 
   </div>;
 }
 
+type SelectPlacement = { left: number; width: number; maxHeight: number; top?: number; bottom?: number };
+
 export function Select({ id, value, options, onChange, placeholder, ariaLabel, ariaDescribedBy, compact = false, searchable, disabled = false }: {
   id?: string | undefined; value: string; options: readonly SelectOption[]; onChange: (value: string) => void; placeholder?: string | undefined; ariaLabel?: string | undefined; ariaDescribedBy?: string | undefined; compact?: boolean | undefined; searchable?: boolean | undefined; disabled?: boolean | undefined;
 }) {
   const locale = useContext(LocaleContext);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const [placement, setPlacement] = useState<SelectPlacement>();
   const root = useRef<HTMLDivElement>(null);
   const selected = options.find((option) => option.value === value);
   const showSearch = searchable ?? options.length > 7;
   const normalizedQuery = query.trim().toLocaleLowerCase(locale);
   const visibleOptions = normalizedQuery ? options.filter((option) => `${option.label} ${option.description ?? ''} ${option.meta ?? ''}`.toLocaleLowerCase(locale).includes(normalizedQuery)) : options;
+  const measure = (): SelectPlacement | undefined => {
+    const element = root.current;
+    if (!element) return undefined;
+    const rect = element.getBoundingClientRect();
+    const gap = 6;
+    const margin = 12;
+    const width = Math.min(Math.max(rect.width, compact ? 150 : 260), globalThis.innerWidth - margin * 2);
+    const below = globalThis.innerHeight - rect.bottom - gap - margin;
+    const above = rect.top - gap - margin;
+    const upward = below < 220 && above > below;
+    const maxHeight = Math.max(160, Math.min(upward ? above : below, 420));
+    const left = Math.min(Math.max(compact ? rect.right - width : rect.left, margin), globalThis.innerWidth - width - margin);
+    // The list is positioned against the viewport so an expanded dropdown never
+    // adds scrollable height to the dialog that contains it; that used to make
+    // the dialog sprout a scrollbar and shift its width.
+    return upward
+      ? { left, width, maxHeight, bottom: globalThis.innerHeight - rect.top + gap }
+      : { left, width, maxHeight, top: rect.bottom + gap };
+  };
   useEffect(() => {
     const close = (event: PointerEvent): void => { if (!root.current?.contains(event.target as Node)) setOpen(false); };
     const escape = (event: KeyboardEvent): void => { if (event.key === 'Escape') setOpen(false); };
     document.addEventListener('pointerdown', close); document.addEventListener('keydown', escape);
     return () => { document.removeEventListener('pointerdown', close); document.removeEventListener('keydown', escape); };
   }, []);
+  useEffect(() => {
+    if (!open) return;
+    const reposition = (): void => {
+      const rect = root.current?.getBoundingClientRect();
+      if (!rect) return;
+      if (rect.bottom < 0 || rect.top > globalThis.innerHeight) { setOpen(false); return; }
+      setPlacement(measure());
+    };
+    reposition();
+    globalThis.addEventListener('scroll', reposition, true);
+    globalThis.addEventListener('resize', reposition);
+    return () => { globalThis.removeEventListener('scroll', reposition, true); globalThis.removeEventListener('resize', reposition); };
+  }, [open, compact, showSearch]);
   return <div ref={root} className={`select ${compact ? 'select-compact' : ''} ${open ? 'select-open' : ''}`}>
     <button id={id} type="button" className="select-trigger" aria-label={ariaLabel} aria-describedby={ariaDescribedBy} aria-haspopup="listbox" aria-expanded={open} disabled={disabled} onClick={() => { setOpen((current) => !current); setQuery(''); }}>
       <span className="select-value"><strong lang={selected?.lang}>{selected?.label ?? placeholder ?? translate(locale, 'Select an option')}</strong>{selected?.description ? <small>{selected.description}</small> : null}</span>{selected?.meta ? <span className="select-meta">{selected.meta}</span> : null}<Icon name="arrow" size={15}/>
     </button>
-    {open ? <div className="select-popover">
+    {open && placement ? <div className="select-popover"
+      style={{ left: placement.left, width: placement.width, maxHeight: placement.maxHeight, top: placement.top, bottom: placement.bottom, '--select-options-max': `${Math.max(120, placement.maxHeight - (showSearch ? 54 : 12))}px` } as React.CSSProperties}>
       {showSearch ? <input className="select-search" autoFocus placeholder={translate(locale, 'Search options…')} aria-label={translate(locale, 'Search options…')} value={query} onChange={(event) => setQuery(event.target.value)}/> : null}
       <div className="select-options" role="listbox" aria-label={ariaLabel}>
         {visibleOptions.map((option) => <button type="button" role="option" aria-selected={option.value === value} disabled={option.disabled} className="select-option" key={option.value} onClick={() => { onChange(option.value); setOpen(false); setQuery(''); }}>
@@ -212,13 +249,6 @@ function parseStructured(value: unknown): unknown {
   try { return JSON.parse(value) as unknown; } catch { return value; }
 }
 
-function formatBytes(value: number): string {
-  if (!Number.isFinite(value) || value < 0) return String(value);
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']; let size = value; let unit = 0;
-  while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit += 1; }
-  return `${size >= 10 || unit === 0 ? size.toFixed(unit === 0 ? 0 : 1) : size.toFixed(2)} ${units[unit]}`;
-}
-
 function compactStructuredValue(value: unknown, key: string, parentKey: string, t: Translate, locale: Locale): string {
   if (value === null || value === undefined || value === '') return '—';
   if (Array.isArray(value)) return t('{count} items', { count: value.length });
@@ -302,7 +332,7 @@ export function ResourcePicker({ label, endpoint, value, onChange, t, id, requir
     return parts.join(' · ');
   };
   const options = items.map((item) => ({ value: String(item.id), label: title(item), description: description(item) || undefined, meta: item.online === undefined ? item.status ? t(String(item.status)) : undefined : t(item.online ? 'Online' : 'Offline') }));
-  return <Field label={label} id={id} required={required}><Select id={id} value={value} options={options} ariaLabel={label} searchable disabled={disabled} placeholder={state === 'loading' ? t('Loading options…') : state === 'error' ? t('Could not load options') : emptyLabel ?? t('Select a resource')} onChange={onChange}/></Field>;
+  return <Field label={label} id={id} required={required}><Select id={id} value={value} options={options} ariaLabel={label} searchable disabled={disabled} placeholder={state === 'loading' ? t('Loading options…') : state === 'error' ? t('Could not load options') : emptyLabel ?? t('Select')} onChange={onChange}/></Field>;
 }
 
 export function Stepper({ steps, current, t }: { steps: readonly string[]; current: number; t: Translate }) {

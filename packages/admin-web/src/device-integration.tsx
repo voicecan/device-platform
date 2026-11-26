@@ -1,4 +1,5 @@
 import { forwardProvisioningEvents } from './provisioning-callbacks.js';
+import { decodeBase64Url } from './base64.js';
 import { useEffect, useRef, useState } from 'react';
 import { DEVICE_CONNECT_PROTOCOL, mountDeviceConnector, randomConnectValue } from '@voicecan/device-connect-web';
 import type { DeviceConnectInit, DeviceConnectReady, DeviceConnectRequest, DeviceConnectResponse } from '@voicecan/device-connect-web';
@@ -41,12 +42,6 @@ async function resolveAccessibleClaimedDeviceId(error: unknown, manufacturer: st
 function provisioningDebug(event: string, details?: Readonly<Record<string, unknown>>): void {
   if (details) console.debug(`[Voicecan Provisioning] ${event}`, details);
   else console.debug(`[Voicecan Provisioning] ${event}`);
-}
-
-function decodeBase64Url(value: string): Uint8Array {
-  const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
-  const binary = atob(normalized + '='.repeat((4 - normalized.length % 4) % 4));
-  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
 
 async function devicePost<T>(path: string, body: unknown): Promise<T> {

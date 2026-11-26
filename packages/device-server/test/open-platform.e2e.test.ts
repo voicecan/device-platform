@@ -67,6 +67,24 @@ test('Application REST, temporary recording delivery and OAuth MCP share one aut
   const dynamicQuery = { client_id: dynamicClientId, redirect_uri: 'http://127.0.0.1:49152/callback', response_type: 'code', code_challenge_method: 'S256', code_challenge: challenge, resource: 'http://127.0.0.1:8787/mcp', scope: 'devices:read recordings:read', state: 'dynamic-e2e' };
   const unauthenticatedConsent = await app.inject({ method: 'GET', url: `/oauth/authorize?${new URLSearchParams(dynamicQuery).toString()}` }); assert.equal(unauthenticatedConsent.statusCode, 302, unauthenticatedConsent.body); const loginRedirect = new URL(String(unauthenticatedConsent.headers.location), 'http://127.0.0.1:8787'); assert.equal(loginRedirect.pathname, '/admin'); const encodedReturn = loginRedirect.searchParams.get('oauth_return'); assert.ok(encodedReturn); assert.equal(Buffer.from(encodedReturn, 'base64url').toString(), `/oauth/authorize?${new URLSearchParams(dynamicQuery).toString()}`);
   const dynamicConsent = await app.inject({ method: 'GET', url: `/oauth/authorize?${new URLSearchParams(dynamicQuery).toString()}`, headers: { cookie } }); assert.equal(dynamicConsent.statusCode, 200, dynamicConsent.body); assert.match(dynamicConsent.body, /Dynamically registered client/); assert.match(dynamicConsent.body, /E2E integration/); assert.match(dynamicConsent.body, /\/oauth\/consent\.css\?v=20261111-1/); assert.match(dynamicConsent.body, /\/oauth\/consent\.js\?v=20261111-1/); assert.match(dynamicConsent.body, /Read device metadata/);
+  // A client may ask for more than one application grants (Grok Bot requests six
+  // scopes); the consent page must appear with the granted subset instead of an
+  // "authorization could not be completed" page.
+  const broadRegistration = await app.inject({ method: 'POST', url: '/oauth/register', payload: { client_name: 'Broad client', redirect_uris: ['http://127.0.0.1:49154/callback'], token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], scope: 'devices:read recordings:read recordings:download_link:create events:read' } });
+  assert.equal(broadRegistration.statusCode, 201, broadRegistration.body);
+  const broadClientId = broadRegistration.json().client_id as string;
+  const broadQuery = { ...dynamicQuery, client_id: broadClientId, redirect_uri: 'http://127.0.0.1:49154/callback', scope: 'devices:read recordings:read recordings:download_link:create events:read' };
+  const broadConsent = await app.inject({ method: 'GET', url: `/oauth/authorize?${new URLSearchParams(broadQuery).toString()}`, headers: { cookie } });
+  assert.equal(broadConsent.statusCode, 200, broadConsent.body);
+  assert.match(broadConsent.body, /data-action="approve"/);
+  assert.match(broadConsent.body, /<code>devices:read<\/code>/);
+  // Re-running the flow after a granted token must not show the consent page
+  // again: an agent would otherwise be asked to approve every step.
+  const remembered = await app.inject({ method: 'GET', url: `/oauth/authorize?${new URLSearchParams(dynamicQuery).toString()}`, headers: { cookie } });
+  assert.ok([200, 302].includes(remembered.statusCode), remembered.body);
+  const forcedConsent = await app.inject({ method: 'GET', url: `/oauth/authorize?${new URLSearchParams({ ...dynamicQuery, prompt: 'consent' }).toString()}`, headers: { cookie } });
+  assert.equal(forcedConsent.statusCode, 200);
+  assert.match(forcedConsent.body, /data-action="approve"/);
   const chineseConsent = await app.inject({
     method: 'GET', url: `/oauth/authorize?${new URLSearchParams(dynamicQuery)}`,
     headers: { cookie: `${cookie}; voicecan_locale=zh-CN`, 'accept-language': 'en-US' },

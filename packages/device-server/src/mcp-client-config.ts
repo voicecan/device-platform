@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import type { McpEntry } from './mcp-local-install.js';
-export const quickMcpClients = ['openclaw', 'codex', 'claude', 'claude_code', 'deepseek_harness', 'workbuddy', 'generic'] as const;
+// Personal agents first (the ones the setup page lists one per row), third-party
+// clients behind "Other tools". `claude` (Claude Desktop) stays accepted for
+// existing installs, but the page now offers Claude Code and Claude Duet.
+export const quickMcpClients = ['codex', 'dots', 'claude_code', 'claude_duet', 'muse', 'grok', 'deepseek_harness', 'workbuddy', 'qwen_work', 'hermes', 'openclaw', 'generic', 'claude'] as const;
 export type QuickMcpClient = typeof quickMcpClients[number];
 const quote = (value: string): string => "'" + value.replaceAll("'", "'\\''") + "'";
 
@@ -27,6 +30,24 @@ export function clientConfiguration(client: QuickMcpClient, entry: McpEntry, nam
       `    args: ${JSON.stringify(entry.args)}`,
     ].join('\n') + '\n';
     return { configuration, install_command: null, verify_command: null, server_name: serverName };
+  }
+  // Hermes keeps MCP servers in ~/.hermes/config.yaml under `mcp_servers`, as
+  // YAML; `hermes mcp add` writes the same entry and `hermes mcp test` probes it
+  // (exit 0 connected, 1 failed, 3 not configured).
+  if (client === 'hermes') {
+    const yamlList = (values: readonly string[]) => '[' + values.map((value) => JSON.stringify(value)).join(', ') + ']';
+    const configuration = [
+      'mcp_servers:',
+      `  ${name}:`,
+      `    command: ${JSON.stringify(entry.command)}`,
+      `    args: ${yamlList(entry.args)}`,
+    ].join('\n') + '\n';
+    return {
+      configuration,
+      install_command: ['hermes', 'mcp', 'add', name, '--command', entry.command, '--args', ...entry.args].map(quote).join(' '),
+      verify_command: ['hermes', 'mcp', 'test', name].map(quote).join(' '),
+      server_name: name,
+    };
   }
   // OpenClaw stdio servers are command plus args. `openclaw mcp add` does not
   // write transport, and some released validators reject transport: "stdio".
@@ -61,6 +82,23 @@ export function remoteClientConfiguration(client: Exclude<QuickMcpClient, 'deeps
       install_command: install.map(quote).join(' '),
       login_command: ['openclaw', 'mcp', 'login', name].map(quote).join(' '),
       verify_command: ['openclaw', 'mcp', 'doctor', name, '--probe'].map(quote).join(' '),
+      server_name: name,
+    };
+  }
+  if (client === 'claude_duet' || client === 'dots') {
+    // Both are configured in the product UI by pasting the server address
+    // (Claude: Customize → Connectors; ChatGPT: Settings → Connectors → custom
+    // MCP app). There is no configuration file to generate.
+    return { configuration: url, install_command: null, login_command: null, verify_command: null, server_name: name };
+  }
+  if (client === 'hermes') {
+    // Remote HTTP servers use `url`; Hermes runs the OAuth flow itself when the
+    // server asks for it, so no headers are written here.
+    return {
+      configuration: `mcp_servers:\n  ${name}:\n    url: ${JSON.stringify(url)}\n`,
+      install_command: null,
+      login_command: null,
+      verify_command: ['hermes', 'mcp', 'test', name].map(quote).join(' '),
       server_name: name,
     };
   }

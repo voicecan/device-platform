@@ -120,6 +120,7 @@ Install `@voicecan/device-platform` when you are deploying the self-hosted Serve
 - [Recording Download Grants](docs/recording-download-links.md) — secure application downloads.
 - [MCP server](docs/mcp-server.md) — connect MCP clients and AI tools.
 - [Operations runbook](docs/operations-runbook.md) — deployment, backup, restore, and monitoring.
+- [Data model](docs/data-model.md) — users, groups, devices, and applications, and how access is derived.
 - [Security model](docs/security.md) — authentication, authorization, storage, and Webhook security.
 
 ### Community and project information
@@ -249,6 +250,7 @@ npm install @voicecan/contracts @voicecan/server-client @voicecan/connector-runt
 - [Recording Download Grant](docs/recording-download-links.md)：安全的应用下载。
 - [MCP Server](docs/mcp-server.md)：连接 MCP Client 和 AI 工具。
 - [运维手册](docs/operations-runbook.md)：部署、备份、恢复和监控。
+- [数据模型](docs/data-model.md)：用户、组、设备和应用的关系及授权推导。
 - [安全模型](docs/security.md)：认证、授权、存储和 Webhook 安全。
 
 ### 社区与项目信息

@@ -211,7 +211,6 @@ export function App() {
         globalThis.history.replaceState({ view: 'devices', deviceId }, '', devicePageUrl(globalThis.location.href, deviceId, page));
       }
       const restoredView = viewFromLocation();
-      if (restoredView === 'online-api' && params.get('view') === 'open-platform') updateViewLocation(restoredView, 'replace');
       setView(restoredView);
       setDeviceId(deviceId);
       setDevicePage(page);
@@ -343,7 +342,7 @@ export function App() {
 
   return <LocaleContext.Provider value={locale}>{mode === 'ready' ? <div className="app-shell admin-linear">
     <aside className={`sidebar ${mobileNavOpen ? 'sidebar-open' : ''}`}>
-      <div className="brand"><div><img className="sidebar-brand-logo" src={voicecanLogo} alt="Voicecan" width={130} height={24}/><small>{t('Device platform')}</small></div><button type="button" className="sidebar-close" aria-label={t('Close navigation')} onClick={() => setMobileNavOpen(false)}><Icon name="close"/></button></div>
+      <div className="brand"><button type="button" className="brand-home" onClick={() => selectView('overview')} aria-label={t('Overview')}><img className="sidebar-brand-logo" src={voicecanLogo} alt="Voicecan" width={130} height={24}/><small>{t('Device platform')}</small></button><button type="button" className="sidebar-close" aria-label={t('Close navigation')} onClick={() => setMobileNavOpen(false)}><Icon name="close"/></button></div>
       <nav className="side-nav" aria-label={t('Main navigation')}>
         <section>{visibleNavGroups[0]?.items.map((item) => <Fragment key={item}>
           <button type="button" className={navView === item ? 'active' : undefined}
@@ -380,10 +379,9 @@ export function App() {
         <header className="app-topbar">
           <button type="button" className="mobile-menu" aria-label={t('Open navigation')} onClick={() => setMobileNavOpen(true)}><Icon name="menu"/></button>
           <nav className="breadcrumbs" aria-label={t('Breadcrumb')}>
-            <span className="breadcrumb-root">{t('Voicecan device platform')}</span><span className="breadcrumb-root"><Icon name="arrow" size={14}/></span>
             {inDeviceSection ? <><span className={inDeviceDetails ? 'breadcrumb-device-root' : undefined}>{t('Devices')}</span><span className={inDeviceDetails ? 'breadcrumb-device-root' : undefined}><Icon name="arrow" size={14}/></span></> : null}
             {inDeviceDetails ? <><button type="button" onClick={() => selectView('devices')}>{t('Device list')}</button><Icon name="arrow" size={14}/></> : null}
-            {aiPage ? <><span>{t('AI connections')}</span><Icon name="arrow" size={14}/></> : null}
+            {aiPage ? <><span>{t('Agent Access')}</span><Icon name="arrow" size={14}/></> : null}
             <strong aria-current="page">{t(pageTitle)}</strong>
           </nav>
           <div className="topbar-actions">
@@ -400,11 +398,11 @@ export function App() {
         </div> : null}
       </div>
       <main className="page">
-        {view !== 'files' && view !== 'open-platform' && view !== 'online-api' ? <h1 className="sr-only">{t(pageTitle)}</h1> : null}
+        {view !== 'files' && view !== 'open-platform' ? <h1 className="sr-only">{t(pageTitle)}</h1> : null}
         <div className="page-actions">
           <PageActions view={pageView} t={t} onRefresh={() => void loadResource(view, resourceCursors[resourcePage] ?? '')}/>
         </div>
-        {view === 'files' ? <RecordingLibrary t={t} canSync={!isViewer} locale={locale}/> : null}
+        {view === 'files' ? <RecordingLibrary t={t} canSync={!isViewer} locale={locale} onOpenDevice={selectDevice}/> : null}
         {view === 'overview' ? <Overview t={t} health={health} onNavigate={selectView} onSelectDevice={selectDevice} isSystemAdmin={user?.role === 'system_admin'} isGroupAdmin={user?.membership_role === 'group_admin'} isViewer={isViewer} hasGroup={Boolean(user?.group_id)}/> : null}
         {view === 'profile' && user ? <PersonalInformation t={t} user={user}/> : null}
         {pageView === 'devices' ? <><DeviceFleet t={t} onSelect={selectDevice} active={!deviceId} onAddDevice={canManageGroup || isViewer ? () => selectView('provision') : undefined} onReleaseDevice={isSystemAdmin && !deviceId ? () => setReleaseTarget({ id: '', name: '' }) : undefined} refreshToken={devicesRefreshToken}/>{deviceId ? <DeviceManagement key={deviceId} deviceId={deviceId} page={devicePage} onSelectPage={selectDevicePage} t={t} canEdit={canManageGroup} canRelease={isSystemAdmin} canSync={!isViewer} onDevicesRefresh={() => {}}/> : null}</> : null}
