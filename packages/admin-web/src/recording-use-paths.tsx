@@ -154,6 +154,15 @@ export function scopesForPreset(preset: AccessPreset): readonly string[] {
 /** Shared application name: one connection per group, widened on request. */
 export const agentAccessApplicationName = 'Voicecan AI · Agent access';
 
+/**
+ * Body for widening that connection to a higher preset. The permissions endpoint
+ * is version-checked, so the change must carry the version the page read; without
+ * it the server rejects the request as invalid.
+ */
+export function agentAccessWideningBody(version: number, scopes: readonly string[], missing: readonly string[]): Record<string, unknown> {
+  return { version, permissions: [...scopes], reason: `Add ${missing.join(', ')} from Agent Access` };
+}
+
 export function remoteMcpAddress(value: string): string | undefined {
   try {
     const url = new URL(value);

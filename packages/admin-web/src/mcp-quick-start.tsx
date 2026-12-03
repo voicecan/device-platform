@@ -3,7 +3,7 @@ import { api, errorMessage } from './api.js';
 import { errorCopy, LocaleContext, type Locale } from './i18n.js';
 import { readMcpConnectionStatus, type McpAccess, type McpConnectionStatus } from './mcp-connection-status.js';
 import { recordingVerificationTask } from './recording-task.js';
-import { agentAccessApplicationName, aiClientNames, aiClientOrder, aiClientTransport, metadataScopes, otherAiClients, RecordingTrial, remoteMcpAddress, RemoteToolSetup, scopesForPreset, type AccessPreset, type AiClient } from './recording-use-paths.js';
+import { agentAccessApplicationName, agentAccessWideningBody, aiClientNames, aiClientOrder, aiClientTransport, metadataScopes, otherAiClients, RecordingTrial, remoteMcpAddress, RemoteToolSetup, scopesForPreset, type AccessPreset, type AiClient } from './recording-use-paths.js';
 import { Button, collectionOf, Field, Icon, type Translate } from './ui.js';
 
 type LocalPlan = {
@@ -11,7 +11,7 @@ type LocalPlan = {
   server_name: string; installation?: string | null; verified_tools?: number | null; expires_at: string;
 };
 type Group = { id: string; name: string };
-type Application = { id: string; name: string; group_id: string; status: string; channels: string[] };
+type Application = { id: string; name: string; group_id: string; status: string; channels: string[]; version: number };
 type Setup =
   | { kind: 'local'; plan: LocalPlan }
   | { kind: 'remote'; url: string; scopes: string[]; name: string; applicationName: string };
@@ -63,7 +63,7 @@ async function prepareRemoteApplication(groupId: string, scopes: string[], acces
     if (!confirmWidening(question)) throw new Error('ACCESS_PRESET_UNCHANGED');
     await api(`/open-platform/applications/${encodeURIComponent(detail.id)}/permissions`, {
       method: 'PUT',
-      body: JSON.stringify({ permissions: scopes, reason: `Add ${missing.join(', ')} from Agent Access` }),
+      body: JSON.stringify(agentAccessWideningBody(detail.version, scopes, missing)),
     });
     return await api<Application & { permissions: string[] }>('/open-platform/applications/' + encodeURIComponent(detail.id));
   }

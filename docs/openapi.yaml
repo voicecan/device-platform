@@ -927,10 +927,10 @@ paths:
       responses: { '200': { description: Firmware archived }, '404': { description: Firmware not found or already archived } }
   /devices/{id}/firmware/latest:
     get:
-      summary: Fetch latest production or explicitly selected developer firmware metadata from the local repository
+      summary: Fetch latest production or explicitly selected developer firmware metadata, refreshing it from the official source and importing a newly published build once
       security: [{ sessionCookie: [] }, { groupToken: [devices:read] }]
       parameters: [{ in: path, name: id, required: true, schema: { type: string } }, { in: query, name: channel, schema: { type: string, enum: [production, developer], default: production } }]
-      responses: { '200': { description: Verified channel metadata }, '409': { description: Hardware version has not been observed } }
+      responses: { '200': { description: Verified channel metadata }, '404': { description: No package exists locally or in the configured official source for this hardware version and channel }, '409': { description: Hardware version has not been observed } }
   /devices/{id}/firmware/ota-progress:
     get:
       summary: System Admin reads the live progress of a server-side firmware transfer
