@@ -514,18 +514,19 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
     };
   };
 
+  // Quota is checked when a transfer is planned, never when the inventory merely
+  // discovers files. A Device that reports a large backlog and then stays offline
+  // must not hold quota for recordings it never delivers. Only transfers that are
+  // already in flight (`syncing`) reserve bytes, so the space promised to a
+  // running transfer is not offered again while the next file is planned.
   const ensureUploadCapacity = async (expectedSize: number, replacingFileId?: string): Promise<void> => {
     if (expectedSize > config.maxFileBytes) throw new HttpError(413, 'FILE_TOO_LARGE', 'File exceeds the configured maximum');
     const policy = await readStoragePolicy();
-    const selectedIds = db.dialect === 'postgres'
-      ? 'SELECT jsonb_array_elements_text(d.recording_sync_selection::jsonb)'
-      : 'SELECT value FROM json_each(d.recording_sync_selection)';
     const usage = await db.get<{ used_bytes: number; reserved_bytes: number }>(`
       SELECT
         COALESCE((SELECT SUM(actual_size) FROM recording_files WHERE status='synced' AND deletion_status<>'object_deleted'),0) AS used_bytes,
-        COALESCE((SELECT SUM(f.expected_size) FROM recording_files f JOIN devices d ON d.id=f.device_id
-          WHERE (? IS NULL OR f.id<>?) AND (f.status='syncing' OR (f.status='pending'
-            AND (d.recording_sync_selection IS NULL OR f.id IN (${selectedIds}))))),0) AS reserved_bytes`, [replacingFileId ?? null, replacingFileId ?? null]);
+        COALESCE((SELECT SUM(expected_size) FROM recording_files
+          WHERE (? IS NULL OR id<>?) AND status='syncing'),0) AS reserved_bytes`, [replacingFileId ?? null, replacingFileId ?? null]);
     if (Number(usage?.used_bytes ?? 0) + Number(usage?.reserved_bytes ?? 0) + expectedSize > policy.maxStorageBytes) throw new HttpError(507, 'STORAGE_QUOTA_EXCEEDED', 'Storage quota exceeded');
     if (config.storageDriver !== 's3_direct') {
       const capacity = await storage.capacity();
@@ -1469,6 +1470,80 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
     await audit(request, context, 'device.status_refresh_requested', 'device', deviceId, String(device.group_id));
     return success(reply, { device_id: deviceId, accepted: true, transport: 'ws' }, 202);
   });
+  // A check for updates has two jobs: an empty catalog on a fresh deployment has to
+  // fill itself, and a release published after the first import has to be noticed.
+  // Each explicit check therefore asks the configured official source for its newest
+  // build and imports it only when the local catalog does not hold that version and
+  // it is newer. Installs themselves stay local: the BLE package download and the
+  // Server OTA never reach the Internet, they stream the verified local copy.
+  const pendingFirmwareImports = new Map<string, Promise<Row>>();
+  const officialSourceCooldownMs = 5 * 60_000;
+  let officialSourceCooldownUntil = 0;
+  const officialSourceMetadata = async (hardwareVersion: string, channel: FirmwareChannel): Promise<{ official: OfficialFirmware | null; failure?: unknown }> => {
+    if (Date.now() < officialSourceCooldownUntil) return { official: null };
+    try { return { official: await officialFirmware(config, { hardware_version: hardwareVersion }, channel) }; }
+    catch (error) {
+      // No build for this hardware and channel is an answer, not an outage.
+      if (error instanceof HttpError && error.statusCode === 404) return { official: null };
+      // An unreachable release server must not slow every later click down.
+      officialSourceCooldownUntil = Date.now() + officialSourceCooldownMs;
+      app.log.warn({ code: error instanceof HttpError ? error.code : 'OFFICIAL_FIRMWARE_UNAVAILABLE', hardware_version: hardwareVersion, channel, error: error instanceof Error ? error.message : String(error) }, 'official firmware source could not be read; firmware checks answer from the local catalog');
+      return { official: null, failure: error };
+    }
+  };
+  const storeOfficialFirmware = (request: FastifyRequest, context: AccessContext, hardwareVersion: string, channel: FirmwareChannel, official: OfficialFirmware): Promise<Row> => {
+    const key = JSON.stringify([channel, hardwareVersion, official.version]);
+    const pending = pendingFirmwareImports.get(key);
+    if (pending) return pending;
+    const operation = (async (): Promise<Row> => {
+      const content = await downloadOfficialFirmware(config, official);
+      const firmwareId = id('firmware'); const stored = await storeFirmwareStream(config, firmwareId, (async function* () { yield content; })()); const timestamp = now();
+      try { await db.run('INSERT INTO firmware_packages(id,version,hardware_version,release_channel,source,release_notes,package_size,checksum,crc16,max_ble_chunk,object_path,status,published_at,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,\'active\',?,?,?,?)', [firmwareId, official.version, hardwareVersion, channel, 'official', official.release_notes ?? '', stored.packageSize, stored.checksum, official.crc16, official.max_ble_chunk, stored.objectPath, official.published_at, context.actorId, timestamp, timestamp]); }
+      catch (error) {
+        await rm(resolve(config.firmwareDir, stored.objectPath), { force: true }).catch(() => undefined);
+        // Another process may have imported the same release while this one was
+        // downloading it; its copy is equivalent and already in the catalog.
+        const raced = await db.get<Row>('SELECT * FROM firmware_packages WHERE hardware_version=? AND release_channel=? AND version=?', [hardwareVersion, channel, official.version]);
+        if (raced && String(raced.status) === 'active') return raced;
+        throw error;
+      }
+      const row = await db.get<Row>('SELECT * FROM firmware_packages WHERE id=?', [firmwareId]);
+      if (!row) throw new Error('FIRMWARE_IMPORT_LOST');
+      await audit(request, context, 'firmware.official_imported', 'firmware_package', firmwareId, undefined, `Imported ${hardwareVersion} ${channel} ${official.version} while checking for updates`);
+      return row;
+    })();
+    pendingFirmwareImports.set(key, operation);
+    return operation.finally(() => { if (pendingFirmwareImports.get(key) === operation) pendingFirmwareImports.delete(key); });
+  };
+  const latestFirmwareForCheck = async (request: FastifyRequest, context: AccessContext, device: Row, hardwareVersion: string, channel: FirmwareChannel): Promise<LocalFirmware> => {
+    const local = await latestLocalFirmware(db, hardwareVersion, channel, device.firmware_version).catch((error: unknown) => {
+      if (error instanceof HttpError && error.code === 'FIRMWARE_NOT_FOUND') return null;
+      throw error;
+    });
+    // Filling the platform-wide catalog is an administrator action; read-only
+    // accounts and Application tokens keep the plain local answer.
+    if (context.actorType === 'user' && (context.isSystemAdmin || context.isGroupAdmin)) {
+      const lookup = await officialSourceMetadata(hardwareVersion, channel);
+      const official = lookup.official;
+      if (official && (!local || compareFirmwareVersions(official.version, local.version) > 0)) {
+        const known = await db.get<Row>('SELECT * FROM firmware_packages WHERE hardware_version=? AND release_channel=? AND version=?', [hardwareVersion, channel, official.version]);
+        // A withdrawn release stays withdrawn, and an old build never replaces a
+        // newer local one.
+        if (known) { if (String(known.status) === 'active') return mapLocalFirmware(known, device.firmware_version); }
+        else {
+          try { return mapLocalFirmware(await storeOfficialFirmware(request, context, hardwareVersion, channel, official), device.firmware_version); }
+          catch (error) {
+            if (!local) throw error;
+            app.log.warn({ code: 'OFFICIAL_FIRMWARE_IMPORT_FAILED', hardware_version: hardwareVersion, channel, version: official.version, error: error instanceof Error ? error.message : String(error) }, 'official firmware could not be imported; the check answers from the local catalog');
+          }
+        }
+      }
+      // Nothing local to fall back on: report why the release server answered nothing.
+      if (!local && lookup.failure) throw lookup.failure;
+    }
+    return local ?? latestLocalFirmware(db, hardwareVersion, channel, device.firmware_version);
+  };
+
   app.get('/api/v1/admin/firmware-packages', async (request, reply) => {
     const context = await resolveAccess(request); requireSystemAdmin(context);
     const rows = await db.all<Row>('SELECT * FROM firmware_packages ORDER BY created_at DESC,id DESC LIMIT 200');
@@ -1522,10 +1597,10 @@ export async function buildServer(config: ServerConfig, options: { database?: Da
     const context = await resolveAccess(request); requireScope(context, 'devices:read'); const deviceId = String((request.params as Row).id); const device = await requireDevice(context, deviceId);
     const channel = String((request.query as Row).channel ?? 'production'); if (channel !== 'production' && channel !== 'developer') throw new HttpError(400, 'INVALID_FIRMWARE_CHANNEL', 'channel must be production or developer');
     const hardwareVersion = String(device.hardware_version ?? '').trim(); if (!hardwareVersion) throw new HttpError(409, 'DEVICE_HARDWARE_VERSION_UNKNOWN', 'Refresh the online device status before checking firmware.');
-    let firmware = await latestLocalFirmware(db, hardwareVersion, channel, device.firmware_version);
+    let firmware = await latestFirmwareForCheck(request, context, device, hardwareVersion, channel);
     // Uploaded packages carry no notes. The release server publishes them for its
     // own latest build, so adopt them once and keep them in the local catalog.
-    if (!firmware.release_notes) {
+    if (!firmware.release_notes && Date.now() >= officialSourceCooldownUntil) {
       try {
         const official = await officialFirmware(config, { hardware_version: hardwareVersion }, channel);
         if (official.version === firmware.version && official.release_notes) {

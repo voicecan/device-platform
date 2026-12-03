@@ -32,7 +32,7 @@ All API failures use `{ success:false, code, message, request_id }`. Callers bra
 | `DEVICE_CONNECTION_REQUIRED` | 409 | Device controls require an active Server WebSocket. The Admin UI may alternatively execute the reviewed operation directly through an authenticated local BLE maintenance session. |
 | `DEVICE_CONTROL_UNAVAILABLE` | 409 | The Server WebSocket ended before dispatch. The command is failed instead of being left queued; reconnect and explicitly retry. |
 | `RECORDING_NOT_RETRYABLE` | 409 | Direct retry is limited to `failed` recordings; use the reviewed reset flow for stale synchronization. |
-| `FIRMWARE_NOT_FOUND` | 404 | Upload a matching local package or explicitly import one from the configured official source. |
+| `FIRMWARE_NOT_FOUND` | 404 | Neither the local repository nor the configured official source holds a package for this hardware version and channel. Check the Device's reported `hardware_version`, the release channel, and the official source configuration. |
 | `FIRMWARE_VERSION_EXISTS` | 409 | Publish a new version; hardware/channel/version tuples are immutable. |
 | `FIRMWARE_OBJECT_UNAVAILABLE` | 503 | Restore the local firmware file together with its database catalog entry before retrying OTA. |
 | `FIRMWARE_OBJECT_SIZE_MISMATCH` / `FIRMWARE_OBJECT_CHECKSUM_MISMATCH` | 503 | The local package no longer matches its catalog; quarantine it and restore or import a verified copy. |
@@ -40,7 +40,7 @@ All API failures use `{ success:false, code, message, request_id }`. Callers bra
 | `INVALID_RESET_MODE` | 400 | Use `failed` or `failed_and_stale`; reset never deletes synchronized recording objects. |
 | `CONTENT_LENGTH_MISMATCH` | 400 | Device body length differs from the immutable plan. |
 | `S3_ATTEMPT_EXPIRED` | 409 | Create a new staging attempt; never reuse the expired PUT URL. |
-| `STORAGE_QUOTA_EXCEEDED` | 507 | Configured total quota would be exceeded. |
+| `STORAGE_QUOTA_EXCEEDED` | 507 | The next recording transfer would exceed the configured total quota. Counted: stored bytes and transfers already in flight. Not counted: recordings that were discovered but never pulled. Free space, raise `VOICECAN_MAX_STORAGE_BYTES`, or delete recordings. |
 | `STORAGE_LOW_SPACE` | 507 | Local/relay disk reached the stop watermark. Free space and reconcile. |
 | `FILE_TOO_LARGE` | 413 | Recording exceeds `VOICECAN_MAX_FILE_BYTES`. |
 | `BACKFILL_PREVIEW_STALE` | 409 | Event selection changed; preview and confirm again. |

@@ -11,6 +11,8 @@ The Device Server treats discovery, transfer, storage commit, and recovery as se
 5. The file becomes `syncing` and emits `recording.sync_started`.
 6. A successful immutable storage commit becomes `synced` and emits `file.synced`. A terminal device/storage error becomes `failed` and emits `recording.sync_failed`.
 
+The storage quota is evaluated once per file, when its upload plan is created, not when the inventory discovers it. A Device that reports a large backlog reserves nothing until it starts delivering, so a bound Device that stays offline cannot hold the platform's capacity. Only `syncing` rows count as reserved: bytes already promised to an in-flight transfer are not offered again while planning the next file, and committed bytes move from reserved to stored. A Device whose next file no longer fits keeps that file at the head of its queue and retries the plan after the planning backoff, so the backlog resumes when space is freed or `VOICECAN_MAX_STORAGE_BYTES` is raised. Discovered-but-unpulled rows stay visible as `queued_bytes` in the sync summary without consuming quota.
+
 Device status queries are sent one at a time and advance only after the matching response. Inventory, transfer, control and OTA work always take priority over this best-effort status lane. Concurrent manual synchronization requests for the same Device reuse the active command instead of creating duplicate inventories.
 
 An in-flight status query is re-sent immediately after the next Device heartbeat ACK, because that ACK has just woken the Device RX path. The original status-query deadline is not extended; the retry is best-effort and is skipped while inventory, transfer, control, or OTA work is active. This avoids adding a separate keepalive for status queries.
